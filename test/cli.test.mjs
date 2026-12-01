@@ -81,6 +81,10 @@ test('missing arguments and malformed values are usage errors in the same style'
   await usageError(['migrations', 'apply', 'a.sql', '--dry-run'], 'migrations apply: .*--dry-run', /^ship migrations apply <file> /);
   await usageError(['migrations', 'plan'], 'migrations plan: missing migration file name', /^ship migrations plan <file> /);
   await usageError(['migrations', 'plan', 'a.sql', 'b.sql'], 'migrations plan: unexpected argument: b.sql', /^ship migrations plan <file> /);
+  const verifyReplay = /^ship migrations verify-replay <file> {3,}read a migration's post-conditions from a local replay/;
+  await usageError(['migrations', 'verify-replay'], 'migrations verify-replay: missing migration file name', verifyReplay);
+  await usageError(['migrations', 'verify-replay', 'a.sql', 'b.sql'], 'migrations verify-replay: unexpected argument: b.sql', verifyReplay);
+  await usageError(['migrations', 'verify-replay', 'a.verify'], 'migrations verify-replay: a.verify: give a .sql migration file', verifyReplay);
   await usageError(['frobnicate'], 'frobnicate: unknown command', /^usage:\n {2}ship check /, { lines: 0 });
 });
 
@@ -115,7 +119,7 @@ test('ship unhold and ship migrations reject what they cannot take with exit 2',
   const sub = await ship('migrations', 'nope');
   assert.equal(sub.code, 2, sub.stderr);
   assert.match(sub.stderr, /^✗ ship migrations: unknown subcommand: nope/);
-  assert.match(sub.stdout, /^ship migrations plan <file> {3,}.*\n {2}ship migrations apply <file> {3,}.*\n {2}ship migrations ack <file>… {3,}mark migration files as cleared for deploy\n$/);
+  assert.match(sub.stdout, /^ship migrations plan <file> {3,}.*\n {2}ship migrations apply <file> {3,}.*\n {2}ship migrations ack <file>… {3,}mark migration files as cleared for deploy\n {2}ship migrations verify-replay <file> {3,}.*\n$/);
   assert.equal((await ship('migrations')).code, 2);
   const flag = await ship('migrations', 'ack', '--nope');
   assert.equal(flag.code, 2, flag.stderr);
@@ -124,7 +128,7 @@ test('ship unhold and ship migrations reject what they cannot take with exit 2',
 
 test('the usage lists every command with its description in one column', { timeout: 30_000 }, async () => {
   const rows = (await ship()).stdout.split('\n').filter((l) => l.startsWith('  ship '));
-  assert.equal(rows.length, 14);
+  assert.equal(rows.length, 15);
   assert.equal(new Set(rows.map((l) => l.match(/^ {2}ship .*? {2,}/)[0].length)).size, 1, rows.join('\n'));
 });
 
