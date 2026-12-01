@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { commitFiles, git, makeOrigin } from './helpers.mjs';
 import { addAcks, writeHold } from '../lib/state.mjs';
 import { UsageError } from '../lib/shared.mjs';
-import { at, requiresSetup, setupDeploy } from './deploy-fixture.mjs';
+import { at, healthy, requiresSetup, setupDeploy } from './deploy-fixture.mjs';
 import { requiredState, runDeploy } from '../lib/deploy.mjs';
 import { deployDeps } from '../lib/repo.mjs';
 
@@ -67,6 +67,36 @@ test('an unknown live blocks it and its dependents', async () => {
   assert.match(s.lines.join('\n'), /✗ app: live unknown/);
   assert.match(s.lines.join('\n'), /! tick: waits for app \(blocked\)/);
   assert.deepEqual(await s.cloud.wranglerCalls(), []);
+});
+
+test('a hand deploy of other code over ship\'s version stays live unknown and blocks its dependents', async () => {
+  const s = await setupDeploy({ seed: ({ first }) => ({ 'example-app': at(first), 'example-tick': at(first) }), change: { 'workers/tick/src/index.ts': '2' } });
+  const hand = s.cloud.addVersion('example-app', { triggered: 'upload' }); // another etag: other code
+  s.cloud.addDeployment('example-app', hand.id, { message: 'Automatic deployment on upload', triggered: 'upload' });
+  assert.equal(await s.deploy(), 1);
+  assert.match(s.lines.join('\n'), new RegExp(`✗ app: live unknown \\(version ${hand.id.slice(0, 8)} was made outside ship \\(no message\\)\\)`));
+  assert.match(s.lines.join('\n'), /! tick: waits for app \(blocked\)/);
+  assert.ok(s.cloud.apiCalls.some((c) => c.path === `workers/scripts/example-app/versions/${hand.id}`), 'the copy was looked for, not assumed away');
+  assert.deepEqual(await s.cloud.wranglerCalls(), []);
+});
+
+test('a deploy over a secret bulk copy promotes, and its automatic rollback goes back to the copy, secrets and all', async () => {
+  let copy = null;
+  const s = await setupDeploy({ seed: ({ first }) => ({ 'example-app': at(first), 'example-tick': at(first) }), change: { 'app/src/a.ts': '2' },
+    probe: (p) => (p.worker === 'example-app' && !p.preview && p.versionId !== copy.id ? 500 : healthy(p)) });
+  copy = s.cloud.bulkCopy('example-app');
+  await addAcks(s.deps.stateRoot, 't/r', ['db/001.sql']);
+  assert.equal(await s.deploy(), 1);
+  const text = s.lines.join('\n');
+  const [promote, rollback] = (await s.cloud.state('example-app')).deployments.slice(-2);
+  assert.match(promote.annotations['workers/message'], new RegExp(`^sha:${s.head} app run:`), text);
+  assert.equal(rollback.versions[0].version_id, copy.id);
+  assert.equal(rollback.annotations['workers/message'], `sha:${s.first} rollback`);
+  assert.equal(s.cloud.live('example-app'), copy.id);
+  assert.match(text, new RegExp(`Rolled back to ${s.first.slice(0, 7)} \\(${copy.id.slice(0, 8)}\\); live probes after rollback: ok`));
+  // the plan and the reread before the promote resolved the copy through one client: each version read once
+  const reads = s.cloud.apiCalls.filter((c) => /^workers\/scripts\/example-app\/versions\/[^/?]+$/.test(c.path)).map((c) => c.path.split('/').pop());
+  assert.deepEqual(reads.sort(), [(await s.cloud.state('example-app')).versions[0].id, copy.id].sort());
 });
 
 test('a hold skips the deployable and its dependents', async () => {

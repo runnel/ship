@@ -55,6 +55,21 @@ test('versions: two pages at most, newest first', async () => {
   assert.equal(calls.length, 2);
 });
 
+test('version: one read per version for the life of the client; a failed read is tried again', async () => {
+  const detail = { id: 'v1', resources: { script: { etag: 'e1' } } };
+  let fail = true;
+  const { fetchImpl, calls } = fakeFetch({ 'GET workers/scripts/w/versions/v1': { success: true, result: detail } });
+  const flaky = (url, init) => (url.endsWith('/versions/v2') && fail ? Promise.resolve(new Response('bad gateway', { status: 502 })) : fetchImpl(url, init));
+  const cf = cloudflare({ token: 't', accountId: ACCOUNT, fetchImpl: flaky });
+  assert.deepEqual(await Promise.all([cf.version('w', 'v1'), cf.version('w', 'v1')]), [detail, detail]);
+  assert.deepEqual(await cf.version('w', 'v1'), detail);
+  assert.equal(calls.length, 1);
+  await assert.rejects(cf.version('w', 'v2'), /GET workers\/scripts\/w\/versions\/v2: HTTP 502/);
+  fail = false;
+  await assert.rejects(cf.version('w', 'v2'), CloudflareError, 'read again, and this time Cloudflare answers');
+  assert.equal(calls.length, 2);
+});
+
 test('createDeployment sends what wrangler versions deploy sends; errors hide the account', async () => {
   const { fetchImpl, calls } = fakeFetch({ 'POST workers/scripts/w/deployments': { success: true, result: { id: 'new' } },
     'POST workers/scripts/w/deployments?force=true': { success: true, result: { id: 'forced' } },

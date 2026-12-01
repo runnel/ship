@@ -96,3 +96,36 @@ test('with several files left, the hint gives one apply command per file, in num
   assert.equal(await runStatus({ cwd: s.work, deps: s.deps }), 0);
   assert.match(s.lines.join('\n'), /in number order:\n {4}ship migrations apply 001\.sql\n {4}ship migrations apply 002\.sql\n {4}ship migrations apply 010\.sql\n {2}one that goes after the deploy instead: ship migrations ack 001\.sql 002\.sql 010\.sql$/m);
 });
+
+// `wrangler secret bulk` after a ship deploy of A and a merge of B that is not deployed yet.
+const bulkAfterMerge = async () => {
+  const s = await setupDeploy({ seed: ({ first }) => ({ 'example-app': at(first), 'example-tick': at(first) }), change: { 'app/src/a.ts': '2' } });
+  s.cloud.bulkCopy('example-app');
+  return s;
+};
+const isDetail = (url) => /\/versions\/[^/?]+$/.test(url);
+
+test('a secret bulk copy keeps the live commit known: B is pending, nothing to adopt', async () => {
+  const s = await bulkAfterMerge();
+  assert.equal(await runStatus({ cwd: s.work, deps: s.deps }), 0);
+  const text = s.lines.join('\n');
+  assert.match(text, new RegExp(`^· app: live ${s.first.slice(0, 7)} "initial" · pending: 1 commit\\(s\\) #9$`, 'm'));
+  assert.doesNotMatch(text, /live unknown|ship adopt|is not deployed/);
+});
+
+test('a copy is not taken on trust: a detail without an etag, or one that cannot be read, leaves live unknown', async () => {
+  const s = await bulkAfterMerge();
+  const noEtag = async (url, init) => {
+    const res = await s.cloud.fetch(url, init);
+    if (!isDetail(url)) return res;
+    const body = await res.json();
+    delete body.result.resources.script.etag;
+    return new Response(JSON.stringify(body), { status: 200 });
+  };
+  assert.equal(await runStatus({ cwd: s.work, deps: { ...s.deps, fetch: noEtag } }), 0);
+  assert.match(s.lines.join('\n'), /^✗ app: live unknown \(version [0-9a-f]{8} was made outside ship \(no message\)\) · to adopt: ship adopt --plan/m);
+  s.lines.length = 0;
+  const down = async (url, init) => (isDetail(url) ? new Response('bad gateway', { status: 502 }) : s.cloud.fetch(url, init));
+  assert.equal(await runStatus({ cwd: s.work, deps: { ...s.deps, fetch: down } }), 0);
+  assert.match(s.lines.join('\n'), /^✗ app: live unknown \(version [0-9a-f]{8} was made outside ship \(no message\); reading it in full failed: Cloudflare GET workers\/scripts\/example-app\/versions\/[0-9a-f-]+: HTTP 502\) · to adopt/m);
+});
