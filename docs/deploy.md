@@ -10,7 +10,7 @@ dependency order, from a fresh worktree of the main branch, on your machine.
 | `ship deploy [<name>…] [--dry-run]` | Deploy every deployable (or the named ones) whose files changed since its live commit. `--dry-run` runs the gates, setup, checks, builds and `preDeploy` steps, uploads nothing, and exits 0 when all of that passed, and then its last line says that nothing was uploaded (with nothing pending, the usual "live" line prints instead). | yes |
 | `ship deploy --redeploy <name>…` | Deploy the named deployables even when nothing changed (same code again). The names are required. | yes |
 | `ship status` | Per deployable: live commit, pending commits, holds, an undeployed newest version; migrations not cleared. Read-only. | yes |
-| `ship adopt --plan` | Read-only: per Worker, the main commit at the time its live code was uploaded, and the adopt commands for it. Skips Workers whose live commit is already known, in the repository and on main, and never guesses for a version made by `wrangler versions secret put`. | no |
+| `ship adopt --plan` | Read-only: per Worker whose live commit is unknown, the last commit ship knew live there (a safe lower bound to adopt), or for a Worker ship never deployed the main commit at the time its live code was uploaded, with the adopt command. Skips Workers whose live commit is already known, in the repository and on main. | no |
 | `ship adopt --at <sha> (<name>… \| --all)` | Record that each Worker's current version was built from `<sha>` (7–40 hex digits, a commit on main): a new Cloudflare deployment of that version at 100%, annotated `sha:<sha> adopt`. A split deployment is refused, and so is a `<sha>` that would hide pending commits of a Worker whose live commit is known. Also records every migration file present at `<sha>` as cleared. See [Adopting](#adopting). | no |
 | `ship rollback <name>` | Show what a rollback would do and print the command for it. Read-only. | no |
 | `ship rollback <name> --to <version> [--revert-secrets]` | Set a hold, promote an earlier version (its id: at least 6 hex digits, the first 8 are enough; any version among the last 200 whose commit is known) and probe it. `--revert-secrets` sends the deployment with `?force=true`, so the rollback also undoes secret changes made since that version; without it Cloudflare refuses (error 10220). See [Rollbacks](#rollbacks). | no |
@@ -107,20 +107,30 @@ Unknown keys are refused at every level of the file, not only at the top: in a c
 Every version and deployment ship makes carries the message `sha:<40 hex> …`, sha first
 (Cloudflare cuts messages at 1,000 characters; `wrangler deploy` keeps 50 on the deployment). The
 live commit is read from the current deployment: its own message, else the code of its version (a
-deployment stamp of that version, the version's message, or — for a version Cloudflare made when a
-secret was changed with `wrangler secret put` — the version before it). A split deployment, a
-version made outside ship (including `wrangler versions secret put`, which copies the newest
-version whether or not it is deployed) or history beyond the last 50 deployments / 200 versions is
+deployment stamp of that version, the version's message, or — for a version that only changed
+secrets — the version before it). Cloudflare marks only `wrangler secret put` as a secret change;
+`wrangler secret bulk`, `wrangler versions secret put` (which copies the newest version whether or
+not it is deployed) and the dashboard make versions that look made outside ship. For such a version
+ship reads it and the version before it in full: when the script etag, the runtime settings
+(compatibility date and flags, assets, usage model) and the bindings other than secrets are the
+same, it is a copy and is followed like a secret change, up to five in a row. A split deployment, a
+version made outside ship that is not proven a copy (other code, a changed var or setting, an answer
+without an etag, a read that fails) or history beyond the last 50 deployments / 200 versions is
 **live unknown**: that deployable (and what comes after it) is not deployed until `ship adopt`.
+`ship rollback` counts proven copies among the secret changes a rollback would undo.
 
 ## Adopting
 
-`ship adopt --plan` suggests, per Worker, the main commit at the time its live code was uploaded
-(adopting it makes every later commit that touches the deployable pending). `ship adopt --at <sha>`
-stamps the current version as built from `<sha>`. A `<sha>` later than the code that is really live
-hides the commits in between from `ship deploy`; for a Worker whose live commit is already known
-that is refused (exit 1, the commits named, the migrations not recorded), while the same commit or an
-older one is fine.
+`ship adopt --plan` looks at each Worker whose live commit is not known. When ship knew an earlier
+commit there (the newest deployment with a known commit, or past the deployment history an older
+version), it names that commit and leaves the choice to the owner: adopting it is safe, because every
+later commit that touches the deployable becomes pending and the next `ship deploy` ships it. Only for
+a Worker with no commit ship knows (one ship never deployed) does it suggest the main commit at the
+time its live code was uploaded. A Worker whose live commit is known, through a proven copy too, has
+nothing to adopt. `ship adopt --at <sha>` stamps the current version as built from `<sha>`. A `<sha>`
+later than the code that is really live hides the commits in between from `ship deploy`; for a Worker
+whose live commit is already known that is refused (exit 1, the commits named, the migrations not
+recorded), while the same commit or an older one is fine.
 
 ## What `ship deploy` does
 

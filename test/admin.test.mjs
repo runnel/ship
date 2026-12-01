@@ -397,15 +397,47 @@ test('adopt refuses a real commit that is only on a side branch', async () => {
   assert.deepEqual([...(await readAcks(s.deps.stateRoot, 't/r'))], []);
 });
 
-test('adopt --plan does not guess from a version made by wrangler versions secret put', async () => {
-  const s = await setupDeploy({ clockStart: Date.now() + 60_000, seed: () => ({
-    'example-app': { versions: [{ message: 'by hand' }, { message: 'Updated secret "K"' }], deployments: [{ versionId: null }] },
-    'example-tick': { versions: [{ message: 'Updated secret "K"' }, { triggered: 'secret' }], deployments: [{ versionId: null }] } }) });
+test('adopt --plan reads through proven copies, names a safe lower bound for other code, and guesses only without one', async () => {
+  const s = await setupDeploy({ options: { third: true }, clockStart: Date.now() + 60_000, change: { 'app/src/a.ts': '2' }, seed: ({ first, head }) => ({
+    // `wrangler versions secret put` copied ship's undeployed upload of head, and the copy was deployed
+    'example-app': { versions: [{ id: 'app-a', message: `sha:${first} app` }, { message: `sha:${head} app`, etag: 'e-head' }, { message: 'Updated secret "K"', etag: 'e-head' }],
+      deployments: [{ versionId: 'app-a', message: `sha:${first} app` }, { versionId: null }] },
+    // a copy of a version ship never knew: the guess, from when that code was uploaded
+    'example-tick': { versions: [{ message: 'by hand', etag: 'e-hand' }, { message: 'Updated secret "K"', etag: 'e-hand' }], deployments: [{ versionId: null }] },
+    // other code deployed by hand over ship's deployment
+    'example-job': { versions: [{ id: 'job-a', message: `sha:${first} job` }, { triggered: 'upload' }],
+      deployments: [{ versionId: 'job-a', message: `sha:${first} job` }, { versionId: null, message: 'Automatic deployment on upload', triggered: 'upload' }] } }) });
   assert.equal(await runAdopt({ cwd: s.work, plan: true, deps: s.deps }), 0);
   const text = s.lines.join('\n');
-  assert.match(text, /\? app: its live version was made by `wrangler versions secret put` — name the commit yourself/);
-  assert.match(text, /\? tick: its live version was made by `wrangler versions secret put` — name the commit yourself/);
-  assert.doesNotMatch(text, /code uploaded|ship adopt --at/);
+  assert.match(text, new RegExp(`· app: live commit already known \\(${s.head.slice(0, 7)}\\); nothing to adopt`));
+  assert.match(text, new RegExp(`· tick: code uploaded .*; main then: ${s.head.slice(0, 7)}`));
+  assert.match(text, new RegExp(`\\? job: live unknown \\(version [0-9a-f]{8} was made outside ship \\(no message\\)\\) — name the commit yourself; last commit ship knew live: ${s.first.slice(0, 7)} \\(adopting it makes every later commit that touches it pending\\)`));
+  assert.match(text, new RegExp(`^ {2}ship adopt --at ${s.head.slice(0, 12)} tick$`, 'm'));
+  assert.doesNotMatch(text, /--at .* (app|job)/);
+  assert.deepEqual(posts(s.cloud), []);
+});
+
+test('after a secret bulk copy adopt --plan has nothing to adopt, and adopting the undeployed merge is refused', async () => {
+  const s = await setupDeploy({ seed: ({ first }) => ({ 'example-app': at(first), 'example-tick': at(first) }), change: { 'app/src/a.ts': '2' } });
+  s.cloud.bulkCopy('example-app');
+  assert.equal(await runAdopt({ cwd: s.work, plan: true, deps: s.deps }), 0);
+  assert.match(s.lines.join('\n'), new RegExp(`· app: live commit already known \\(${s.first.slice(0, 7)}\\); nothing to adopt`));
+  assert.doesNotMatch(s.lines.join('\n'), /ship adopt --at/);
+  s.lines.length = 0;
+  assert.equal(await runAdopt({ cwd: s.work, at: s.head, names: ['app'], deps: s.deps }), 1);
+  assert.match(s.lines.join('\n'), new RegExp(`✗ app: ${s.first.slice(0, 7)} is live and known; adopting ${s.head.slice(0, 7)} would hide 1 commit\\(s\\) that touch it`));
+  assert.deepEqual(posts(s.cloud), []);
+});
+
+test('a manual rollback past a secret bulk copy counts it as a secret change it undoes', async () => {
+  const s = await setupDeploy({ change: { 'app/src/a.ts': '2' }, seed: twoVersions });
+  s.cloud.bulkCopy('example-app');
+  assert.equal(await runRollback({ cwd: s.work, name: 'app', deps: s.deps }), 0, s.lines.join('\n'));
+  const text = s.lines.join('\n');
+  assert.match(text, new RegExp(`now: ${s.head.slice(0, 7)} `));
+  assert.match(text, new RegExp(`back to: ${s.first.slice(0, 7)} initial`));
+  assert.match(text, /undoes 1 secret change/);
+  assert.match(text, /run: ship rollback app --to [0-9a-f]{8} --revert-secrets/);
 });
 
 test('rollback says when the secret changes between the two versions cannot be counted', async () => {

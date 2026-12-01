@@ -187,3 +187,23 @@ test('deployments and versions page the same way, newest first', async () => {
   const cf = cloudflare({ token: 't', accountId: 'acc', fetchImpl: cloud.fetch });
   assert.deepEqual((await cf.deployments('example-app')).map((d) => d.versions[0].version_id), ['v3', 'v2', 'v1']);
 });
+
+test('a version read answers its resources; bulkCopy deploys a copy of the live version with the secret added', async () => {
+  const dir = await tempDir('cloud-');
+  const cloud = await fakeCloud({ dir: join(dir, 'cloud'), workers: seeded });
+  const cf = cloudflare({ token: 't', accountId: 'acc', fetchImpl: cloud.fetch });
+  const seededId = cloud.live('example-app');
+  const copy = cloud.bulkCopy('example-app');
+  assert.equal(cloud.live('example-app'), copy.id);
+  assert.deepEqual(copy.annotations, { 'workers/triggered_by': 'upload' });
+  assert.equal((await cloud.state('example-app')).deployments.at(-1).annotations['workers/message'], 'Automatic deployment on upload');
+  const [base, made] = await Promise.all([cf.version('example-app', seededId), cf.version('example-app', copy.id)]);
+  assert.equal(made.number, base.number + 1);
+  assert.match(base.resources.script.etag, /^[0-9a-f]{64}$/);
+  assert.equal(made.resources.script.etag, base.resources.script.etag);
+  assert.deepEqual(made.resources.script_runtime, base.resources.script_runtime);
+  assert.deepEqual(made.resources.bindings, [...base.resources.bindings, { name: 'K', type: 'secret_text' }]);
+  const upload = cloud.addVersion('example-app');
+  assert.notEqual((await cf.version('example-app', upload.id)).resources.script.etag, base.resources.script.etag, 'an upload is new code');
+  await assert.rejects(cf.version('example-app', 'no-such-version'), CloudflareError);
+});
