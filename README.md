@@ -107,7 +107,7 @@ ship status           # what is live
 - [Checks and merge](docs/checks-and-merge.md): how `ship check` runs, lanes and `ship queue`, `ship land`, `ship merge`.
 - [Overflow](docs/overflow.md): GitHub Actions and Cloudflare Workers Builds.
 - [Deploy](docs/deploy.md): `ship deploy`, the deploys `ship land` starts, `ship status`, adopting, holds, rollbacks.
-- [Applying migrations](docs/migrations.md): `ship migrations apply` and `plan`.
+- [Applying migrations](docs/migrations.md): `ship migrations apply`, `plan` and `verify-replay`.
 - [Contributing](CONTRIBUTING.md): the tests and the leak guard, for working on ship itself.
 - [Changelog](CHANGELOG.md).
 

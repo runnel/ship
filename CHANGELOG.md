@@ -6,10 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `ship migrations verify-replay <file>` ([Applying migrations](docs/migrations.md#applying-migrations)): reads a migration's post-conditions from a local replay database that has just run the file, with the parser and probe `ship migrations apply` uses after its apply, so a declaration apply would refuse, a condition that raises an error and one that does not hold fail a check step before the merge.
+- `ship` is on every check step's `PATH`: ship's own `bin/` comes first, so a step calls the ship that runs it, on an overflow runner too.
 - The optional `notify` config block ([Notify](docs/configuration.md#notify)): when a land merges and then waits for a migration nobody has cleared, ship tells the owner once per file (the file, the command that clears it, and the merged pull requests waiting behind it) through a command that gets the message on stdin, with a macOS notification as a fallback, and once more when it is cleared and live.
 
 ### Changed
 
+- The dry run before an apply is no longer skipped for a literal `SET` of `lock_timeout` or `statement_timeout` to a nonzero value in `ms` or `s` no longer than the dry run's own limit (a function's `set statement_timeout to '2s'`, say), or for a comment line that names one. `0`, a longer value, other units and `set_config` still skip it.
 - A land ends with exit 3 at once, naming the block, when a deployable it touches is blocked for a reason that does not clear by itself (imports outside its paths, a live commit not in the repository or not on main). It no longer waits for the debounce and a deploy that fails. `live unknown` still goes to the deploy, which reads live again.
 - A land reads an object `ship.config.mjs` for its floors straight from the mirror; only a function config is evaluated in a checkout.
 - One helper writes ship's state files atomically; a write that fails no longer leaves a `.tmp` file beside its target.
