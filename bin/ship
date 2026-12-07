@@ -1,0 +1,3 @@
+#!/bin/sh
+# `ship` on a check step's PATH (buildEnv in lib/proc.mjs): the ship that runs the step.
+exec node "$(dirname "$0")/ship.mjs" "$@"

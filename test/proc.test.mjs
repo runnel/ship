@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { buildEnv, run, capture, captureWithin, ownsItsGroup } from '../lib/proc.mjs';
 import { assertGone, isGone, killQuietly, readPid, tempDir } from './helpers.mjs';
@@ -17,6 +17,16 @@ test('buildEnv keeps only allowlisted keys and forces a real locale', () => {
   assert.equal(env.LC_ALL, 'en_US.UTF-8');
   assert.equal(env.CI, 'true');
   assert.equal(env.EXTRA, '1');
+});
+
+test('a step finds the ship that runs it first on its PATH', { timeout: 30_000 }, async () => {
+  const bin = fileURLToPath(new URL('../bin', import.meta.url));
+  assert.equal(buildEnv({}, { PATH: '/usr/bin:/bin' }).PATH, `${bin}:/usr/bin:/bin`);
+  const dir = await tmp();
+  const r = await run('command -v ship; ship migrations verify-replay', { cwd: dir, env: buildEnv(), logFile: join(dir, 'log') });
+  assert.equal(r.code, 2, r.tail.join('\n'));
+  assert.equal(r.tail[0], join(bin, 'ship'));
+  assert.ok(r.tail.includes('✗ ship migrations verify-replay: missing migration file name'), r.tail.join('\n'));
 });
 
 test('run returns the exit code and the last lines, and writes the log', async () => {

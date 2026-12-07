@@ -42,8 +42,9 @@ classified.
 Steps run with a minimal environment: `HOME`, `PATH`, `SHELL`, `USER`, `TMPDIR` and `LANG` from
 your shell (`LC_ALL` is forced to a real locale), `CI=true`, `SHIP_CHANGED_FILES` (the changed
 paths, one per line) and the `env` of the check and the step. Nothing else your shell has exported
-reaches a step. Because `HOME` is passed, tools can still read your dotfiles, `~/.npmrc` for
-instance.
+reaches a step. ship's own `bin/` comes first on `PATH`, so a step can call `ship`: the one running
+the check, on an overflow runner too. Because `HOME` is passed, tools can still read your dotfiles,
+`~/.npmrc` for instance.
 
 Then require the status on main. This call **replaces the branch's whole protection**: read the
 current settings first (`gh api repos/acme/app/branches/main/protection`) and carry them over.

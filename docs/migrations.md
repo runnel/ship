@@ -20,8 +20,10 @@ are hashed, shown, dry-run and applied are those of one commit) and then:
    why, for a file with `CONCURRENTLY`, `VACUUM`, `ALTER SYSTEM` or `CREATE DATABASE` (they cannot
    run in a transaction) and for one with effects that outlive a rollback: `setval`, a
    session-level advisory lock, `dblink`, `pg_terminate_backend`, or its own `lock_timeout` /
-   `statement_timeout` (a lone `SET` of those is simply dropped from the dry run). `nextval` leaves
-   a gap in a sequence, which is harmless;
+   `statement_timeout` (a lone `SET` of those is simply dropped from the dry run; a literal `SET` to
+   a nonzero value in `ms` or `s` no longer than the dry run's own limit, such as a function's
+   `set statement_timeout to '2s'`, only stops it sooner and does not count; a comment that names one still does).
+   `nextval` leaves a gap in a sequence, which is harmless;
 5. prints the plan (commit, file, size and hash, project, post-conditions with their state now,
    earlier migrations not yet cleared, the SQL) and waits. The typed word goes on (`yes`; `apply
    again` when an earlier send of this file has no recorded result), `v` shows all of the SQL,
@@ -91,6 +93,14 @@ comments) and runs read-only: a condition that tries to write fails instead of p
 or recorded, so a session can check a migration and its declarations before asking the owner to
 apply it. Without a terminal only the first line of a Postgres error is printed, since later lines
 can quote row data.
+
+`ship migrations verify-replay <file>` reads a file's post-conditions, with the parser and the
+read-only probe that `apply` uses after its apply, from a local database that has just run the file
+(a throwaway replay that `psql` reaches through the `PG*` variables). Run from a check step after the
+replay applies the file, it fails on a declaration `apply` would refuse, on a condition that raises
+an error and on one that does not hold: before the merge, not after the file has committed on
+production. A replay usually holds no rows, so a condition about table rows should also hold on an
+empty table.
 
 What the terminal check does and does not do: it stops a script that merely runs the command or
 pipes an answer into it. It does **not** stop a process that allocates a pseudo-terminal of its own
