@@ -606,7 +606,8 @@ test('psqlQuery sends the SQL on stdin and answers a psql error as the Supabase 
   await fake(2, 'psql: error: connection to server on socket "/nowhere/.s.PGSQL.5432" failed: No such file or directory\nmore');
   await assert.rejects(psqlQuery('select 1;', { env }), (e) => e instanceof OutcomeUnknown && /^psql: error: connection to server/.test(e.message) && !/more/.test(e.message));
   await rm(join(bin, 'psql'));
-  await assert.rejects(psqlQuery('select 1;', { env }), (e) => e instanceof OutcomeUnknown && /ENOENT/.test(e.message));
+  // Only the emptied folder on PATH: a CI runner has a real psql in /usr/bin.
+  await assert.rejects(psqlQuery('select 1;', { env: { PATH: bin } }), (e) => e instanceof OutcomeUnknown && /ENOENT/.test(e.message));
 });
 
 // The same through a real Postgres, where one is installed: a check step on the replay calls
