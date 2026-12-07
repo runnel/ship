@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 
 const API = 'https://api.cloudflare.com/client/v4/accounts/acc/';
 
@@ -70,12 +70,19 @@ export async function fakeCloud({ dir, workers = {}, hosts = {}, probe = () => 2
   const state = {};
   const ensure = (name) => (state[name] ??= { versions: [], deployments: [], previews: true, crons: [] });
   const annotations = (message, triggered) => ({ ...(message ? { 'workers/message': message } : {}), 'workers/triggered_by': triggered });
-  const insertVersion = (name, { id = randomUUID(), message = null, triggered = 'version_upload' } = {}) => {
+  // What the versions list leaves out and a version's own read has: its script etag (new code by
+  // default), runtime settings and bindings. Kept beside the list, by version id.
+  const resources = new Map();
+  const RUNTIME = { compatibility_date: '2026-01-01', compatibility_flags: ['nodejs_compat'], usage_model: 'standard' };
+  const insertVersion = (name, { id = randomUUID(), message = null, triggered = 'version_upload', etag = randomBytes(32).toString('hex'),
+    runtime = RUNTIME, bindings = [{ name: 'MODE', type: 'plain_text', text: 'live' }] } = {}) => {
     const w = ensure(name);
     const v = { id, number: w.versions.length + 1, metadata: { created_on: now(), source: 'wrangler' }, annotations: annotations(message, triggered) };
     w.versions.push(v);
+    resources.set(id, { script: { etag, handlers: ['fetch'] }, script_runtime: runtime, bindings });
     return v;
   };
+  const bulkCopies = new Set(); // versions that changed secrets without Cloudflare marking them so
   const insertDeployment = (name, versionId, { message = null, triggered = 'deployment', source = 'wrangler' } = {}) => {
     const d = { id: randomUUID(), created_on: now(), source, strategy: 'percentage', versions: [{ version_id: versionId, percentage: 100 }], annotations: annotations(message, triggered) };
     ensure(name).deployments.push(d);
@@ -111,13 +118,24 @@ export async function fakeCloud({ dir, workers = {}, hosts = {}, probe = () => 2
     const n = Number(params.get('page') ?? 1);
     return [...items].reverse().slice((n - 1) * per, n * per); // newest first
   };
-  const METHODS = { 'account-subdomain': ['GET'], subdomain: ['GET'], schedules: ['GET'], versions: ['GET'], deployments: ['GET', 'POST'] };
+  const METHODS = { 'account-subdomain': ['GET'], subdomain: ['GET'], schedules: ['GET'], versions: ['GET'], 'versions/id': ['GET'], deployments: ['GET', 'POST'] };
 
   const cloud = {
     bin, apiCalls,
     addVersion: (name, v) => { sync(); return insertVersion(name, v); },
     addDeployment: (name, versionId, d) => { sync(); return insertDeployment(name, versionId, d); },
     live: (name) => { sync(); return liveOf(name); },
+    // What `wrangler secret bulk` does: a copy of the live version with the secret set, which
+    // Cloudflare marks as an upload with no message and deploys at once.
+    bulkCopy: (name, { secret = 'K' } = {}) => {
+      sync();
+      const from = resources.get(liveOf(name));
+      const bindings = [...from.bindings.filter((b) => b.name !== secret), { name: secret, type: 'secret_text' }];
+      const v = insertVersion(name, { triggered: 'upload', etag: from.script.etag, runtime: from.script_runtime, bindings });
+      bulkCopies.add(v.id);
+      insertDeployment(name, v.id, { message: 'Automatic deployment on upload', triggered: 'upload' });
+      return v;
+    },
     state: async (name) => { sync(); return state[name]; },
     wranglerCalls: async () => (await readFile(callsFile, 'utf8')).split('\n').filter(Boolean).map((l) => JSON.parse(l)),
     setWrangler: (b) => writeFile(behaviour, JSON.stringify(b)),
@@ -127,8 +145,8 @@ export async function fakeCloud({ dir, workers = {}, hosts = {}, probe = () => 2
       if (url.startsWith(API)) {
         const path = url.slice(API.length);
         apiCalls.push({ method, path, body: init.body ? JSON.parse(init.body) : undefined });
-        const m = path.match(/^workers\/scripts\/([^/?]+)\/(deployments|versions|subdomain|schedules)(?:\?(.*))?$/);
-        const route = path === 'workers/subdomain' ? 'account-subdomain' : m?.[2];
+        const m = path.match(/^workers\/scripts\/([^/?]+)\/(deployments|versions|subdomain|schedules)(?:\?(.*)|\/([^/?]+))?$/);
+        const route = path === 'workers/subdomain' ? 'account-subdomain' : m?.[4] ? `${m[2]}/id` : m?.[2]; // versions/id: one version's own read
         // A route the fake does not model is a mistake in the test, not a missing Worker.
         if (!METHODS[route]?.includes(method)) throw new Error(`fake cloud: no such API route: ${method} ${path}`);
         if (route === 'account-subdomain') return json({ success: true, result: { subdomain: 'example' } });
@@ -143,13 +161,18 @@ export async function fakeCloud({ dir, workers = {}, hosts = {}, probe = () => 2
           const target = w.versions.find((v) => v.id === body.versions[0].version_id);
           if (!target) return json({ success: false, errors: [{ code: 10209, message: 'Version not found' }] }, 400);
           const liveNumber = w.versions.find((v) => v.id === liveOf(name))?.number ?? 0;
-          const secretSince = w.versions.some((v) => v.annotations['workers/triggered_by'] === 'secret' && v.number > target.number && v.number <= liveNumber);
+          const secretSince = w.versions.some((v) => (v.annotations['workers/triggered_by'] === 'secret' || bulkCopies.has(v.id)) && v.number > target.number && v.number <= liveNumber);
           if (secretSince && params.get('force') !== 'true') {
             return json({ success: false, errors: [{ code: 10220, message: 'A secret has changed since this version was active. The following secrets have changed: K' }] }, 400);
           }
           return json({ success: true, result: insertDeployment(name, target.id, { message: body.annotations['workers/message'], source: 'api' }) });
         }
         if (route === 'deployments') return json({ success: true, result: { deployments: page(w.deployments, params) } });
+        if (route === 'versions/id') {
+          const v = w.versions.find((x) => x.id === decodeURIComponent(m[4]));
+          if (!v) return json({ success: false, errors: [{ code: 10209, message: 'Version not found' }] }, 404);
+          return json({ success: true, result: { ...v, resources: resources.get(v.id) } });
+        }
         return json({ success: true, result: { items: page(w.versions, params) } });
       }
       // A probe: a preview host names its version; a live host serves the current deployment.

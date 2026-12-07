@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `ship adopt --plan` names, for a Worker whose live commit is unknown, the last commit ship knew live there as a lower bound (later commits become pending) instead of the main commit at the time the live version was made, which for a secret change was too late. The upload-time guess is left only for a Worker with no commit ship knows.
 - The dry run before an apply is no longer skipped for a literal `SET` of `lock_timeout` or `statement_timeout` to a nonzero value in `ms` or `s` no longer than the dry run's own limit (a function's `set statement_timeout to '2s'`, say). `0`, a longer value, other units, `set_config` and a comment that names one still skip it.
 - A land ends with exit 3 at once, naming the block, when a deployable it touches is blocked for a reason that does not clear by itself (imports outside its paths, a live commit not in the repository or not on main). It no longer waits for the debounce and a deploy that fails. `live unknown` still goes to the deploy, which reads live again.
 - A land reads an object `ship.config.mjs` for its floors straight from the mirror; only a function config is evaluated in a checkout.
@@ -19,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A version that only changed secrets no longer makes the live commit unknown when Cloudflare does not mark it as a secret change (`wrangler secret bulk`, `wrangler versions secret put`, the dashboard). Ship reads it and the version before it in full and follows it when the script etag, runtime settings and bindings other than secrets are the same; anything not proven so stays live unknown. `ship rollback` counts such copies among the secret changes it would undo.
 - A versioned deploy no longer refuses to promote because Cloudflare's versions list is late: it waits (up to 90 s) until its own upload is listed and refuses only when a version with a higher number than ours exists. An upload that never shows ends with `our upload … is not in the versions list`, not `was made after ours`.
 - `ship queue | head` and other early-closing readers no longer end ship with an unhandled `EPIPE`; the command runs to its own end.
 - A land that waits out `liveWaitHours` names the hold on a deployable it touches in its last line.

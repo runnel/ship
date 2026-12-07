@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SPLIT, codeSha, currentOf, describeCurrent, madeBySecretPut, newestVersion, parseSha, previousCode, resolveLive, secretChangesBetween } from '../lib/live.mjs';
+import { SPLIT, codeSha, currentOf, describeCurrent, newestVersion, parseSha, previousCode, readLive, resolveLive, sameCode, secretChangesBetween } from '../lib/live.mjs';
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
@@ -75,8 +75,8 @@ test('newestVersion, previousCode and secretChangesBetween', () => {
   assert.equal(newestVersion(versions).id, 'v4');
   const live = resolveLive({ deployments, versions });
   assert.deepEqual(previousCode({ deployments, versions }, live), { versionId: 'v3', sha: B, created_on: at(3), deployed: true });
-  assert.deepEqual(secretChangesBetween(versions, 'v4', 'v2').map((v) => v.id), ['v3']);
-  assert.deepEqual(secretChangesBetween(versions, 'v4', 'v3').map((v) => v.id), []);
+  assert.deepEqual(secretChangesBetween({ versions }, 'v4', 'v2').map((v) => v.id), ['v3']);
+  assert.deepEqual(secretChangesBetween({ versions }, 'v4', 'v3').map((v) => v.id), []);
 });
 
 test('previousCode falls back to older versions outside the deployment history, marked as never deployed', () => {
@@ -98,14 +98,108 @@ test('the fallback of previousCode ignores newer versions, versions with the liv
 
 test('secret changes cannot be counted when either version is outside the history that was read', () => {
   const versions = [ver(3, `sha:${A}`), ver(4, null, 'secret')];
-  assert.equal(secretChangesBetween(versions, 'v4', 'v1'), null);
-  assert.equal(secretChangesBetween(versions, 'v1', 'v3'), null);
-  assert.deepEqual(secretChangesBetween(versions, 'v4', 'v3').map((v) => v.id), ['v4']);
+  assert.equal(secretChangesBetween({ versions }, 'v4', 'v1'), null);
+  assert.equal(secretChangesBetween({ versions }, 'v1', 'v3'), null);
+  assert.deepEqual(secretChangesBetween({ versions }, 'v4', 'v3').map((v) => v.id), ['v4']);
 });
 
-test('a version made by wrangler versions secret put is recognised by its message', () => {
-  assert.equal(madeBySecretPut(ver(2, 'Updated secret "K"')), true);
-  assert.equal(madeBySecretPut(ver(2, `sha:${A} app`)), false);
-  assert.equal(madeBySecretPut(ver(2, null, 'secret')), false);
-  assert.equal(madeBySecretPut({}), false);
+// A version's own read (cf.version), in the shape Cloudflare answers.
+const detail = ({ etag = 'e1', date = '2026-01-01', mode = 'live', secrets = ['K'] } = {}) => ({
+  resources: {
+    script: { etag, handlers: ['fetch'] },
+    script_runtime: { compatibility_date: date, compatibility_flags: ['nodejs_compat'], usage_model: 'standard' },
+    bindings: [{ name: 'MODE', type: 'plain_text', text: mode }, ...secrets.map((name) => ({ name, type: 'secret_text' })), { name: 'KV', type: 'kv_namespace', namespace_id: 'n1' }],
+  },
+});
+
+test('sameCode: the same etag, runtime and bindings other than secrets, whatever the order', () => {
+  assert.equal(sameCode(detail(), detail()), true);
+  assert.equal(sameCode(detail(), detail({ secrets: ['K', 'NEW'] })), true, 'a secret added');
+  const reordered = detail();
+  reordered.resources.bindings.reverse();
+  reordered.resources.script_runtime = Object.fromEntries(Object.entries(reordered.resources.script_runtime).reverse());
+  assert.equal(sameCode(detail(), reordered), true);
+});
+
+test('sameCode: other code, a changed var, compatibility date, placement or cache options, or a detail without an etag is not the same', () => {
+  assert.equal(sameCode(detail(), detail({ etag: 'e2' })), false);
+  const placed = detail();
+  placed.resources.script.placement_mode = 'smart';
+  assert.equal(sameCode(detail(), placed), false, 'placement');
+  assert.equal(sameCode(detail(), { ...detail(), cache_options: { enabled: true } }), false, 'cache options');
+  assert.equal(sameCode(detail(), detail({ mode: 'test' })), false);
+  assert.equal(sameCode(detail(), detail({ date: '2026-02-01' })), false);
+  assert.equal(sameCode(detail({ etag: null }), detail({ etag: null })), false);
+  const noBindings = detail();
+  delete noBindings.resources.bindings;
+  assert.equal(sameCode(noBindings, noBindings), false);
+  assert.equal(sameCode(undefined, undefined), false);
+});
+
+test('a proven copy is followed like a secret change, also under a marked one; without the proof it is made outside ship', () => {
+  const versions = [ver(1, `sha:${A}`), ver(2, `sha:${B} app`), ver(3), ver(4, null, 'secret')];
+  const deployments = [dep(1, 'v2', `sha:${B} app`), dep(2, 'v3', 'Automatic deployment on upload', 'upload'), dep(3, 'v4', null, 'secret')];
+  const unproven = resolveLive({ deployments, versions });
+  assert.equal(unproven.state, 'unknown');
+  assert.equal(unproven.outside, 'v3');
+  assert.match(unproven.reason, /version v3 was made outside ship/);
+  const history = { deployments, versions, copies: new Set(['v3']) };
+  assert.deepEqual(resolveLive(history), { state: 'known', sha: B, versionId: 'v4' });
+  assert.equal(codeSha('v3', history).sha, B);
+  // a rollback skips the copies and counts them as secret changes it would undo
+  assert.deepEqual(previousCode(history, resolveLive(history)), { versionId: 'v1', sha: A, created_on: at(1), deployed: false });
+  assert.deepEqual(secretChangesBetween(history, 'v4', 'v1').map((v) => v.id), ['v3', 'v4']);
+  assert.deepEqual(secretChangesBetween({ versions }, 'v4', 'v1').map((v) => v.id), ['v4']);
+});
+
+// A Cloudflare client over fixed lists and details; `details` maps a version id to its detail or
+// to an Error its read throws. Records which details were read.
+const fakeCf = ({ deployments, versions, details }) => {
+  const reads = [];
+  return {
+    reads,
+    deployments: async () => deployments,
+    versions: async () => versions,
+    version: async (_, id) => {
+      reads.push(id);
+      if (details[id] instanceof Error) throw details[id];
+      return details[id];
+    },
+  };
+};
+
+test('readLive proves copies one below the other and resolves through them', async () => {
+  const versions = [ver(1, `sha:${A} app`), ver(2), ver(3)];
+  const deployments = [dep(1, 'v1', `sha:${A} app`), dep(2, 'v2', null, 'upload'), dep(3, 'v3', null, 'upload')];
+  const cf = fakeCf({ deployments, versions, details: { v1: detail(), v2: detail({ secrets: ['K', 'L'] }), v3: detail({ secrets: ['K', 'L'] }) } });
+  const { history, live } = await readLive(cf, 'example-app');
+  assert.deepEqual(live, { state: 'known', sha: A, versionId: 'v3' });
+  assert.deepEqual([...history.copies], ['v3', 'v2']);
+});
+
+test('readLive leaves live unknown when the copy is not proven', async () => {
+  const versions = [ver(1, `sha:${A} app`), ver(2)];
+  const deployments = [dep(1, 'v1', `sha:${A} app`), dep(2, 'v2', null, 'upload')];
+  const hand = await readLive(fakeCf({ deployments, versions, details: { v1: detail(), v2: detail({ etag: 'e2' }) } }), 'w');
+  assert.equal(hand.live.state, 'unknown');
+  assert.match(hand.live.reason, /^version v2 was made outside ship \(no message\)$/);
+  assert.deepEqual([...hand.history.copies], []);
+  const failed = await readLive(fakeCf({ deployments, versions, details: { v1: detail(), v2: new Error('Cloudflare GET workers/scripts/w/versions/v2: HTTP 503') } }), 'w');
+  assert.equal(failed.live.state, 'unknown');
+  assert.match(failed.live.reason, /made outside ship \(no message\); reading it in full failed: Cloudflare GET .*HTTP 503$/);
+  // nothing below the version: nothing to compare it with, and nothing is read
+  const first = fakeCf({ deployments: [dep(1, 'v1', null, 'upload')], versions: [ver(1)], details: {} });
+  assert.equal((await readLive(first, 'w')).live.state, 'unknown');
+  assert.deepEqual(first.reads, []);
+});
+
+test('readLive follows at most five copies in a row', async () => {
+  const versions = [ver(1, `sha:${A} app`), ...[2, 3, 4, 5, 6, 7].map((n) => ver(n))];
+  const deployments = [dep(1, 'v1', `sha:${A} app`), dep(7, 'v7', null, 'upload')];
+  const details = Object.fromEntries(versions.map((v) => [v.id, detail()]));
+  const { live } = await readLive(fakeCf({ deployments, versions, details }), 'w');
+  assert.equal(live.state, 'unknown');
+  assert.match(live.reason, /version v2 was made outside ship/);
+  const shorter = versions.slice(0, 6);
+  assert.equal((await readLive(fakeCf({ deployments: [deployments[0], dep(6, 'v6', null, 'upload')], versions: shorter, details }), 'w')).live.sha, A);
 });
