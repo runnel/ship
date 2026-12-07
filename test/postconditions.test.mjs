@@ -152,7 +152,7 @@ test('a literal timeout no longer than the dry run\'s own only stops it sooner, 
   assert.equal(dryRunUnsafe(fn("'2s'")), null, "a function's own lower limit");
   assert.equal(dryRunUnsafe(fn("'120s'")), null, 'as long as the dry run\'s own');
   assert.equal(dryRunUnsafe("do $$ begin set local lock_timeout = '500ms'; end $$;"), null);
-  assert.equal(dryRunUnsafe('-- the function sets statement_timeout to 2 s\n-- ship:verify sql 1 = 1\nselect 1;'), null, 'a comment line is not SQL');
+  assert.match(dryRunUnsafe("insert into public.notes(body) values ('first\n-- second'); select setval('public.s', 100);") ?? '', /setval/, 'a -- line inside a string literal hides nothing');
   for (const unsafe of ["'0'", "'0s'", "'121s'", "'10min'", "'2000'", '0', '2000']) assert.match(dryRunUnsafe(fn(unsafe)) ?? '', /lock_timeout\/statement_timeout/, `set statement_timeout to ${unsafe}`);
   assert.match(dryRunUnsafe("create function f() returns int language sql set lock_timeout = '6s' as $$ select 1 $$;"), /lock_timeout/, 'longer than the dry run\'s 5 s lock limit');
   assert.match(dryRunUnsafe("select set_config('statement_timeout', '1s', true);"), /statement_timeout/);

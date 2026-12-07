@@ -22,7 +22,7 @@ are hashed, shown, dry-run and applied are those of one commit) and then:
    session-level advisory lock, `dblink`, `pg_terminate_backend`, or its own `lock_timeout` /
    `statement_timeout` (a lone `SET` of those is simply dropped from the dry run; a literal `SET` to
    a nonzero value in `ms` or `s` no longer than the dry run's own limit, such as a function's
-   `set statement_timeout to '2s'`, only stops it sooner and does not count, nor do comment lines).
+   `set statement_timeout to '2s'`, only stops it sooner and does not count; a comment that names one still does).
    `nextval` leaves a gap in a sequence, which is harmless;
 5. prints the plan (commit, file, size and hash, project, post-conditions with their state now,
    earlier migrations not yet cleared, the SQL) and waits. The typed word goes on (`yes`; `apply

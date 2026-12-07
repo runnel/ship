@@ -12,7 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- The dry run before an apply is no longer skipped for a literal `SET` of `lock_timeout` or `statement_timeout` to a nonzero value in `ms` or `s` no longer than the dry run's own limit (a function's `set statement_timeout to '2s'`, say), or for a comment line that names one. `0`, a longer value, other units and `set_config` still skip it.
+- The dry run before an apply is no longer skipped for a literal `SET` of `lock_timeout` or `statement_timeout` to a nonzero value in `ms` or `s` no longer than the dry run's own limit (a function's `set statement_timeout to '2s'`, say). `0`, a longer value, other units, `set_config` and a comment that names one still skip it.
 - A land ends with exit 3 at once, naming the block, when a deployable it touches is blocked for a reason that does not clear by itself (imports outside its paths, a live commit not in the repository or not on main). It no longer waits for the debounce and a deploy that fails. `live unknown` still goes to the deploy, which reads live again.
 - A land reads an object `ship.config.mjs` for its floors straight from the mirror; only a function config is evaluated in a checkout.
 - One helper writes ship's state files atomically; a write that fails no longer leaves a `.tmp` file beside its target.
