@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { readFile } from 'node:fs/promises';
-import { runMigrationsApply } from '../lib/migrate.mjs';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { psqlQuery, runMigrationsApply, runVerifyReplay } from '../lib/migrate.mjs';
+import { buildEnv, run } from '../lib/proc.mjs';
+import { OutcomeUnknown } from '../lib/supabase.mjs';
 import { addAcks, readAcks, readClearances, recordAttempt, unsettledAttempt } from '../lib/state.mjs';
 import { UsageError } from '../lib/shared.mjs';
 import { fakeGh, git, makeOrigin, tempDir } from './helpers.mjs';
@@ -500,4 +503,148 @@ test('recording a file found in place stops when the conditions no longer hold a
   assert.match(s.text(), /✗ the conditions no longer hold, so nothing was recorded:\n {4}✗ table public\.things/);
   assert.equal((await s.clearances()).size, 0);
   assert.doesNotMatch(s.text(), /applied, but NOT cleared/);
+});
+
+// verify-replay: the post-conditions read back from a replay database that has just run the file.
+
+// A stand-in for psql that answers each probe from `facts`: label → true, false, an error line, or
+// an Error that is thrown (no answer). `sent` lists the labels in the order they were read.
+function replay(facts) {
+  const sent = [];
+  const query = async (sql) => {
+    const label = /'label', '((?:[^']|'')*)'/.exec(sql)[1].replaceAll("''", "'");
+    sent.push(label);
+    const fact = facts[label];
+    if (fact instanceof Error) throw fact;
+    if (typeof fact === 'string') return { status: 400, body: { message: `${fact}\nCONTEXT: SQL statement` } };
+    return { status: 400, body: { message: `ERROR:  CHECK_OK ${JSON.stringify([{ label, ok: fact === true }])}\nCONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE` } };
+  };
+  return { sent, query };
+}
+
+async function verifyReplay(files, facts = {}, file = 'db/002_things.sql') {
+  const dir = await tempDir('replay-');
+  for (const [name, text] of Object.entries(files)) {
+    await mkdir(join(dir, name, '..'), { recursive: true });
+    await writeFile(join(dir, name), text);
+  }
+  const lines = [];
+  const db = replay(facts);
+  const code = await runVerifyReplay({ cwd: dir, file, deps: { out: (l) => lines.push(l), query: db.query } });
+  return { code, text: lines.join('\n'), sent: db.sent, dir };
+}
+
+const ARRAY_IN_ANY = "sql 'q' = any((select proargnames from pg_proc where oid = to_regprocedure('public.find(text)')))";
+const ROWS = 'sql exists (select 1 from public.things)';
+
+test('verify-replay passes when every declared post-condition holds on the replay', async () => {
+  const r = await verifyReplay({ 'db/002_things.sql': THINGS }, { 'table public.things': true, 'no-access anon,authenticated public.things': true });
+  assert.equal(r.code, 0, r.text);
+  assert.equal(r.text, '✓ db/002_things.sql: 2 post-condition(s) hold on the replay');
+  assert.deepEqual(r.sent, ['table public.things', 'no-access anon,authenticated public.things']);
+});
+
+test('verify-replay fails on a condition that errors or does not hold, named by its line', async () => {
+  const sql = `-- ship:verify table public.things\n-- ship:verify ${ARRAY_IN_ANY}\n-- ship:verify ${ROWS}\ncreate table public.things (id int);\n`;
+  const r = await verifyReplay({ 'db/002_things.sql': sql }, { 'table public.things': true, [ARRAY_IN_ANY]: 'ERROR:  malformed array literal: "q"', [ROWS]: false });
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.sent, ['table public.things', ARRAY_IN_ANY, ROWS], 'every condition is read, not only up to the first failure');
+  const lines = r.text.split('\n');
+  assert.equal(lines[0], `✗ db/002_things.sql line 2: ${ARRAY_IN_ANY}   [error: ERROR:  malformed array literal: "q"]`);
+  assert.equal(lines[1], `✗ db/002_things.sql line 3: ${ROWS}   [does not hold]`);
+  assert.match(r.text, /errors in ship migrations apply too, after the file has already committed on production/);
+  assert.match(r.text, /a check on table rows must also hold on an empty table \(write it as `not exists \(<rows still to convert>\)`\)/);
+  assert.doesNotMatch(r.text, /table public\.things {3}/, 'a condition that holds is not listed');
+});
+
+test('verify-replay fails on what ship migrations apply refuses, before reading anything', async () => {
+  const unparsable = await verifyReplay({ 'db/002_things.sql': '-- ship:verify function public.find\n-- ship:verify sql $1 = 1\nselect 1;\n' });
+  assert.equal(unparsable.code, 1);
+  assert.match(unparsable.text, /^✗ db\/002_things\.sql line 1: not a valid function target: function public\.find\n✗ db\/002_things\.sql line 2: a sql condition is one expression/);
+  assert.match(unparsable.text, /ship migrations apply refuses a declaration it cannot read/);
+  assert.deepEqual(unparsable.sent, []);
+
+  const none = await verifyReplay({ 'db/002_things.sql': 'create table public.things (id int);\n' });
+  assert.equal(none.code, 1);
+  assert.match(none.text, /^✗ db\/002_things\.sql declares no post-conditions, so ship migrations apply refuses it\. .* or put them in db\/002_things\.verify\.$/);
+  assert.deepEqual(none.sent, []);
+});
+
+test('verify-replay reads a .verify file beside the migration as apply does', async () => {
+  const r = await verifyReplay({ 'db/002_things.sql': 'create table public.things (id int);\n', 'db/002_things.verify': '# the table\nship:verify table public.things\nship:verify rls public.things\n' }, { 'table public.things': true, 'rls public.things': false });
+  assert.equal(r.code, 1);
+  assert.match(r.text, /^✗ db\/002_things\.verify line 3: rls public\.things {3}\[does not hold\]/);
+  const bad = await verifyReplay({ 'db/002_things.sql': '-- ship:verify table public.things\n', 'db/002_things.verify': 'ship:verify table things\n' });
+  assert.equal(bad.code, 1);
+  assert.match(bad.text, /^✗ db\/002_things\.verify line 1: not a valid table target/);
+});
+
+test('verify-replay fails when the replay cannot be read or the file is not there', async () => {
+  const down = await verifyReplay({ 'db/002_things.sql': THINGS }, { 'table public.things': new OutcomeUnknown('psql: error: connection to server on socket "/nowhere/.s.PGSQL.5432" failed') });
+  assert.equal(down.code, 1);
+  assert.match(down.text, /^✗ could not read the replay database: psql: error: connection to server/);
+  const missing = await verifyReplay({}, {}, 'db/009_gone.sql');
+  assert.equal(missing.code, 1);
+  assert.match(missing.text, /^✗ cannot read db\/009_gone\.sql: ENOENT/);
+  await assert.rejects(verifyReplay({}, {}, 'db/002_things.verify'), UsageError);
+  await assert.rejects(verifyReplay({}, {}, ''), UsageError);
+});
+
+test('psqlQuery sends the SQL on stdin and answers a psql error as the Supabase API does', async () => {
+  const bin = await tempDir('psql-');
+  const fake = (exit, stderr) => writeFile(join(bin, 'psql'), `#!/bin/sh\necho "$@" > "${bin}/args"\ncat > "${bin}/stdin"\nprintf '%s' '${stderr}' >&2\nexit ${exit}\n`).then(() => chmod(join(bin, 'psql'), 0o755));
+  const env = { PATH: `${bin}:/usr/bin:/bin` };
+
+  await fake(3, 'psql:<stdin>:2: NOTICE:  a notice first\npsql:<stdin>:2: ERROR:  CHECK_OK [{"label":"x","ok":true}]\nCONTEXT:  PL/pgSQL');
+  const answer = await psqlQuery('begin read only;\nselect 1;', { env });
+  assert.deepEqual(answer, { status: 400, body: { message: 'ERROR:  CHECK_OK [{"label":"x","ok":true}]\nCONTEXT:  PL/pgSQL' } });
+  assert.equal(await readFile(join(bin, 'stdin'), 'utf8'), 'begin read only;\nselect 1;');
+  assert.equal((await readFile(join(bin, 'args'), 'utf8')).trim(), '-X -q -v ON_ERROR_STOP=1 -f -');
+
+  await fake(0, '');
+  assert.deepEqual(await psqlQuery('select 1;', { env }), { status: 200, body: [] });
+  await fake(2, 'psql: error: connection to server on socket "/nowhere/.s.PGSQL.5432" failed: No such file or directory\nmore');
+  await assert.rejects(psqlQuery('select 1;', { env }), (e) => e instanceof OutcomeUnknown && /^psql: error: connection to server/.test(e.message) && !/more/.test(e.message));
+  await rm(join(bin, 'psql'));
+  // Only the emptied folder on PATH: a CI runner has a real psql in /usr/bin.
+  await assert.rejects(psqlQuery('select 1;', { env: { PATH: bin } }), (e) => e instanceof OutcomeUnknown && /ENOENT/.test(e.message));
+});
+
+// The same through a real Postgres, where one is installed: a check step on the replay calls
+// ship from its PATH, psql reads the PG* variables, and a condition that raises fails as one.
+const POSTGRES = ['initdb', 'pg_ctl', 'psql'].every((b) => spawnSync('sh', ['-c', `command -v ${b}`]).status === 0);
+test('a check step runs ship migrations verify-replay against a real replay database', { skip: !POSTGRES && 'no initdb, pg_ctl and psql on PATH', timeout: 120_000 }, async (t) => {
+  const pg = await mkdtemp('/tmp/ship-pg-'); // short: a unix socket path has a length limit
+  const env = { ...process.env, LC_ALL: process.env.LC_ALL && process.env.LC_ALL !== 'C' ? process.env.LC_ALL : 'en_US.UTF-8' };
+  execFileSync('initdb', ['-D', join(pg, 'data'), '-U', 'postgres', '--auth=trust'], { env, stdio: 'ignore' });
+  execFileSync('pg_ctl', ['-D', join(pg, 'data'), '-o', `-p 55433 -k ${pg} -c listen_addresses=''`, '-l', join(pg, 'log'), '-w', 'start'], { env, stdio: 'ignore' });
+  t.after(async () => {
+    spawnSync('pg_ctl', ['-D', join(pg, 'data'), '-m', 'immediate', 'stop'], { env, stdio: 'ignore' });
+    await rm(pg, { recursive: true, force: true });
+  });
+  const work = await tempDir('replay-');
+  await mkdir(join(work, 'db'));
+  await writeFile(join(work, 'db', '002_things.sql'), [
+    '-- ship:verify table public.things',
+    `-- ship:verify ${ARRAY_IN_ANY}`,
+    `-- ship:verify ${ROWS}`,
+    "-- ship:verify sql 'q' = any(array(select unnest(proargnames) from pg_proc where oid = to_regprocedure('public.find(text)')))",
+    'create table public.things (id int);',
+    "create function public.find(q text) returns setof int language sql stable set statement_timeout to '2s' as $$ select id from public.things $$;",
+    '',
+  ].join('\n'));
+  await writeFile(join(work, 'db', '003_more.sql'), '-- ship:verify column public.things.note\n-- ship:verify sql not exists (select 1 from public.things where note is null)\nalter table public.things add column note text;\n');
+  const step = (command, pgEnv = { PGHOST: pg, PGPORT: '55433', PGUSER: 'postgres', PGDATABASE: 'postgres' }) => run(command, { cwd: work, env: buildEnv(pgEnv), logFile: join(work, 'log'), tailLines: 20 });
+
+  const failing = await step('psql -X -q -v ON_ERROR_STOP=1 -f db/002_things.sql && ship migrations verify-replay db/002_things.sql');
+  assert.equal(failing.code, 1, failing.tail.join('\n'));
+  assert.match(failing.tail.join('\n'), /^✗ db\/002_things\.sql line 2: sql 'q' = any\(\(select .*\[error: ERROR: {2}malformed array literal: "q"\]\n✗ db\/002_things\.sql line 3: sql exists \(select 1 from public\.things\) {3}\[does not hold\]\n/m);
+
+  const passing = await step('psql -X -q -v ON_ERROR_STOP=1 -f db/003_more.sql && ship migrations verify-replay db/003_more.sql');
+  assert.equal(passing.code, 0, passing.tail.join('\n'));
+  assert.ok(passing.tail.includes('✓ db/003_more.sql: 2 post-condition(s) hold on the replay'), passing.tail.join('\n'));
+
+  const unreachable = await step('ship migrations verify-replay db/003_more.sql', { PGHOST: join(pg, 'nowhere'), PGPORT: '55433', PGUSER: 'postgres' });
+  assert.equal(unreachable.code, 1);
+  assert.match(unreachable.tail.join('\n'), /✗ could not read the replay database: psql: error: connection to server/);
 });

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { conditionExpression, dryRunSql, dryRunUnsafe, isSingleTransaction, nonTransactional, parseConditions, parseDryRun, parseProbe, probeSql, stripTransaction } from '../lib/postconditions.mjs';
+import { conditionExpression, declaredConditions, dryRunSql, dryRunUnsafe, isSingleTransaction, nonTransactional, parseConditions, parseDryRun, parseProbe, probeSql, sidecarPathOf, stripTransaction } from '../lib/postconditions.mjs';
 
 const one = (line, opts) => parseConditions(`-- ship:verify ${line}\n`, opts);
 const sqlOf = (line) => conditionExpression(one(line).conditions[0]);
@@ -145,6 +145,37 @@ test('timeouts and effects that outlive a rollback: dropped or flagged before th
   assert.match(dryRunUnsafe("select dblink_exec('x', 'y');"), /dblink/);
   assert.match(dryRunUnsafe('select pg_terminate_backend(1);'), /pg_terminate_backend/);
   assert.equal(dryRunUnsafe('select pg_advisory_xact_lock(1); create table t (id int);'), null, 'a transaction-level lock is released with the rollback');
+});
+
+test('a literal timeout no longer than the dry run\'s own only stops it sooner, so the dry run still runs', () => {
+  const fn = (setting) => `create function public.search(q text) returns setof text language sql stable\n  set statement_timeout to ${setting}\nas $$ select q $$;`;
+  assert.equal(dryRunUnsafe(fn("'2s'")), null, "a function's own lower limit");
+  assert.equal(dryRunUnsafe(fn("'120s'")), null, 'as long as the dry run\'s own');
+  assert.equal(dryRunUnsafe("do $$ begin set local lock_timeout = '500ms'; end $$;"), null);
+  assert.match(dryRunUnsafe("insert into public.notes(body) values ('first\n-- second'); select setval('public.s', 100);") ?? '', /setval/, 'a -- line inside a string literal hides nothing');
+  for (const unsafe of ["'0'", "'0s'", "'121s'", "'10min'", "'2000'", '0', '2000']) assert.match(dryRunUnsafe(fn(unsafe)) ?? '', /lock_timeout\/statement_timeout/, `set statement_timeout to ${unsafe}`);
+  assert.match(dryRunUnsafe("create function f() returns int language sql set lock_timeout = '6s' as $$ select 1 $$;"), /lock_timeout/, 'longer than the dry run\'s 5 s lock limit');
+  assert.match(dryRunUnsafe("select set_config('statement_timeout', '1s', true);"), /statement_timeout/);
+  assert.match(dryRunUnsafe('alter role app reset statement_timeout;'), /statement_timeout/);
+  assert.match(dryRunUnsafe(`${fn("'2s'")}\nselect set_config('lock_timeout', '0', false);`), /lock_timeout/, 'an allowed SET does not hide another change');
+});
+
+test('a migration declares its own lines and its .verify file\'s, each label once, each with where it was written', () => {
+  assert.equal(sidecarPathOf('db/002_things.sql'), 'db/002_things.verify');
+  const { conditions, errors } = declaredConditions({
+    path: 'db/002_things.sql',
+    sql: '-- ship:verify table public.things\ncreate table public.things (id int);\n-- ship:verify rls public.things\n',
+    sidecar: '# more\nship:verify rls public.things\nship:verify sql (select count(*) from public.things) = 0\n',
+  });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(conditions.map((c) => [c.at, c.label]), [
+    ['db/002_things.sql line 1', 'table public.things'],
+    ['db/002_things.sql line 3', 'rls public.things'],
+    ['db/002_things.verify line 3', 'sql (select count(*) from public.things) = 0'],
+  ]);
+  const bad = declaredConditions({ path: 'db/003.sql', sql: '-- ship:verify table public.a\n', sidecar: 'ship:verify function public.f\n' });
+  assert.deepEqual(bad.errors, ['db/003.verify line 1: not a valid function target: function public.f']);
+  assert.deepEqual(declaredConditions({ path: 'db/004.sql', sql: 'select 1;\n', sidecar: null }), { conditions: [], errors: [] });
 });
 
 test('what counts as one transaction', () => {
