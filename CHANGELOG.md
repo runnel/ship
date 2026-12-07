@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- `ship adopt --plan` names, for a Worker whose live commit is unknown, the last commit ship knew live there as a safe lower bound (later commits become pending) instead of the main commit at the time the live version was made, which for a secret change was too late. The upload-time guess is left only for a Worker with no commit ship knows.
+- `ship adopt --plan` names, for a Worker whose live commit is unknown, the last commit ship knew live there as a lower bound (later commits become pending) instead of the main commit at the time the live version was made, which for a secret change was too late. The upload-time guess is left only for a Worker with no commit ship knows.
 - A land ends with exit 3 at once, naming the block, when a deployable it touches is blocked for a reason that does not clear by itself (imports outside its paths, a live commit not in the repository or not on main). It no longer waits for the debounce and a deploy that fails. `live unknown` still goes to the deploy, which reads live again.
 - A land reads an object `ship.config.mjs` for its floors straight from the mirror; only a function config is evaluated in a checkout.
 - One helper writes ship's state files atomically; a write that fails no longer leaves a `.tmp` file beside its target.

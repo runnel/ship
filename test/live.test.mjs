@@ -121,8 +121,12 @@ test('sameCode: the same etag, runtime and bindings other than secrets, whatever
   assert.equal(sameCode(detail(), reordered), true);
 });
 
-test('sameCode: other code, a changed var or compatibility date, or a detail without an etag is not the same', () => {
+test('sameCode: other code, a changed var, compatibility date, placement or cache options, or a detail without an etag is not the same', () => {
   assert.equal(sameCode(detail(), detail({ etag: 'e2' })), false);
+  const placed = detail();
+  placed.resources.script.placement_mode = 'smart';
+  assert.equal(sameCode(detail(), placed), false, 'placement');
+  assert.equal(sameCode(detail(), { ...detail(), cache_options: { enabled: true } }), false, 'cache options');
   assert.equal(sameCode(detail(), detail({ mode: 'test' })), false);
   assert.equal(sameCode(detail(), detail({ date: '2026-02-01' })), false);
   assert.equal(sameCode(detail({ etag: null }), detail({ etag: null })), false);

@@ -417,6 +417,22 @@ test('adopt --plan reads through proven copies, names a safe lower bound for oth
   assert.deepEqual(posts(s.cloud), []);
 });
 
+test('adopt --plan names nothing for an unproven copy: its upload time is when a secret changed', async () => {
+  const s = await setupDeploy({ options: { third: true }, change: { 'app/src/a.ts': '2' }, seed: ({ first }) => ({
+    'example-app': at(first),
+    // a copy of a hand upload whose full read fails
+    'example-tick': { versions: [{ message: 'by hand', etag: 'e-hand' }, { message: 'Updated secret "K"', etag: 'e-hand' }], deployments: [{ versionId: null }] },
+    // a copy whose code version is not in the history that was read
+    'example-job': { versions: [{ message: 'Updated secret "K"' }], deployments: [{ versionId: null }] } }) });
+  const fetch = s.deps.fetch;
+  s.deps.fetch = (url, init) => (/\/versions\/[^/?]+$/.test(new URL(url).pathname) ? Promise.resolve(new Response('bad gateway', { status: 502 })) : fetch(url, init));
+  assert.equal(await runAdopt({ cwd: s.work, plan: true, deps: s.deps }), 0);
+  const text = s.lines.join('\n');
+  assert.match(text, /\? tick: live unknown \(.*reading it in full failed.*\) — name the commit yourself/);
+  assert.match(text, /\? job: live unknown \(its live code version is a copy wrangler made for a secret change\) — name the commit yourself/);
+  assert.doesNotMatch(text, /ship adopt --at/);
+});
+
 test('after a secret bulk copy adopt --plan has nothing to adopt, and adopting the undeployed merge is refused', async () => {
   const s = await setupDeploy({ seed: ({ first }) => ({ 'example-app': at(first), 'example-tick': at(first) }), change: { 'app/src/a.ts': '2' } });
   s.cloud.bulkCopy('example-app');
