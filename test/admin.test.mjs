@@ -420,8 +420,8 @@ test('adopt --plan reads through proven copies, names a safe lower bound for oth
 test('adopt --plan names nothing for an unproven copy: its upload time is when a secret changed', async () => {
   const s = await setupDeploy({ options: { third: true }, change: { 'app/src/a.ts': '2' }, seed: ({ first }) => ({
     'example-app': at(first),
-    // a copy of a hand upload whose full read fails
-    'example-tick': { versions: [{ message: 'by hand', etag: 'e-hand' }, { message: 'Updated secret "K"', etag: 'e-hand' }], deployments: [{ versionId: null }] },
+    // a `secret bulk` copy (no message) of a hand upload whose full read fails
+    'example-tick': { versions: [{ message: 'by hand', etag: 'e-hand' }, { triggered: 'upload', etag: 'e-hand' }], deployments: [{ versionId: null }] },
     // a copy whose code version is not in the history that was read
     'example-job': { versions: [{ message: 'Updated secret "K"' }], deployments: [{ versionId: null }] } }) });
   const fetch = s.deps.fetch;
