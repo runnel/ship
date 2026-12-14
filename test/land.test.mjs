@@ -293,6 +293,24 @@ test('the slot adopts a pre-check that is still running: it waits for it, one ru
   assert.equal((await s.merges()).length, 1);
 });
 
+test('a pre-check still in line for the lane when the slot is won yields: the slot checks at the land\'s priority', { timeout: 60_000 }, async () => {
+  const s = await setupLand({ steps: COUNTED, checkExtra: { lane: 'heavy' } });
+  await mkdir(s.deps.tmpRoot, { recursive: true, mode: 0o700 });
+  const lane = join(s.deps.tmpRoot, 'lanes', 'heavy');
+  const freeLane = atTestEnd(await acquire(lane, await ownerInfo({ repo: 'o/x', pr: 1 })));
+  const release = await holdSlot(s);
+  const landing = land(s);
+  await waitUntil(async () => (await readdir(join(s.deps.tmpRoot, 'lanes'))).some((n) => n.startsWith('heavy.q-02-')), 'the pre-check waits for the lane as an optional check');
+  await release();
+  await waitUntil(async () => (await readdir(join(s.deps.tmpRoot, 'lanes'))).some((n) => n.startsWith('heavy.q-01-')), 'the slot\'s check waits for the lane as a land');
+  await freeLane();
+  assert.equal(await landing, 0, s.lines.join('\n'));
+  assert.equal(await s.runs(), 1, 'only the slot\'s check ran');
+  assert.ok(s.lines.some((l) => l.includes('the land got the slot first; it checks there')), s.lines.join('\n'));
+  const [entry] = await ledger(s);
+  assert.deepEqual([entry.pre.state, entry.rechecks], ['yielded', 0]);
+});
+
 test('main moved while waiting: the slot runs the full check against the new main', { timeout: 60_000 }, async () => {
   const s = await setupLand({ steps: COUNTED });
   const release = await holdSlot(s);

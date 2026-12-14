@@ -168,8 +168,10 @@ line. A land that gets the slot at once runs no pre-check.
 - A red pre-check ends the land at once: it leaves the line without taking the slot and exits 1
   (`✗ not landing PR #42: its check against main@… failed while it waited in line (…)`). One that
   was stopped by its pull request or hit a merge conflict exits 2; an error exits 4.
-- A land that wins the slot while its pre-check still runs waits for it (`… the slot waits for it`)
-  rather than start a second check; a pre-check running on a remote keeps running.
+- A land that wins the slot while its pre-check runs its steps here, or on a remote, waits for it
+  (`… the slot waits for it`) rather than start a second check; a remote run is not cancelled. A
+  pre-check still in line for the lane is stopped instead (`the land got the slot first`), and the
+  slot's own check takes the land's place in the lane, ahead of the optional checks.
 - A green pre-check against the main that is still main is reused as below, and the land merges
   with no second run. If main moved while it waited, the slot runs the full land check against
   the new main (`! main moved while PR #42 waited (… → …): checking again against it`).
@@ -313,7 +315,7 @@ started with a branch name, read from GitHub once the pull request was found, el
 when it is not a number, so such a line carries both), the `head`, when it joined the line, got the slot and merged (`joinedAt`,
 `slotAt`, `mergedAt`), `endedAt`, the exit `code`, `reason` (the land's last `✓`/`✗` line, so that an
 exit 2 or 4 carries its cause; `interrupted` for 130), `pre` (the pre-check: `where` it ran,
-`local`, `github` or `cloudflare`; the `main` it ran against, 7 characters; `ms`; and its `state`;
+`local`, `github` or `cloudflare`; the `main` it ran against, 7 characters; `ms`; and its `state`, `yielded` when the slot stopped it before it ran;
 `null` when the land did not wait) and `rechecks` (fresh checks in the slot because main had
 moved since this land's previous check). Readers must ignore keys they do not know. Refusals, early errors and interrupts
 (130) write a line too, with the times that were reached; a land whose repository cannot be read
