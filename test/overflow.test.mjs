@@ -598,6 +598,35 @@ test('overflow.cloudflare config: what is refused', () => {
   ]) assert.throws(() => validateConfig(withCloudflare(bad)), ConfigError, JSON.stringify(bad));
 });
 
+test('a land\'s pre-check may overflow like an optional check; in the slot the same line keeps it here', { timeout: 60_000 }, async () => {
+  const pre = await setup({ steps: ['exit 9'] }); // would be red here
+  const line = await longLine(pre);
+  const p = await prepareCheck(pre);
+  let result;
+  try {
+    result = await checkOnce({ ...p, land: true, precheck: true });
+  } finally {
+    await line.free();
+  }
+  assert.equal(result.state, 'success', pre.lines.join('\n'));
+  assert.equal(result.where, 'github');
+  assert.match(result.description, / · on GitHub$/);
+  assert.equal((await dispatches(pre)).length, 1);
+  await assertPlaceFree(pre);
+
+  const slot = await setup();
+  const line2 = await longLine(slot);
+  const q = await prepareCheck(slot);
+  const run = checkOnce({ ...q, land: true });
+  await waitUntil(async () => (await readdir(join(slot.deps.tmpRoot, 'lanes'))).some((n) => n.startsWith('heavy.q-01-')), 'the in-slot check is in line as a land');
+  await line2.free();
+  const here = await run;
+  assert.equal(here.state, 'success', slot.lines.join('\n'));
+  assert.equal(here.where, 'local');
+  assert.equal((await dispatches(slot)).length, 0);
+  assert.equal((await billingReads(slot)).length, 0);
+});
+
 test('a land check never overflows: second in line behind deploy work, it waits here and asks nobody', { timeout: 60_000 }, async () => {
   const s = await setup();
   await mkdir(s.deps.tmpRoot, { recursive: true, mode: 0o700 });

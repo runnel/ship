@@ -158,15 +158,38 @@ takes. An optional `ship check` of the same head that is running is waited for, 
 and head is refused (exit 2, `is already landing`). A land of another PR that happens to have the
 same head waits for the first one.
 
+**The check while waiting (pre-check).** A land that has to wait for the slot checks the head
+merged with the main of that moment while it waits, beside the wait, in the same process
+(`▸ checking PR #42 against main@… while it waits in line`). It is the same check, at the optional
+checks' place in the heavy lane, and it may go to Cloudflare or GitHub under the same rules as
+`ship check` ([Overflow](overflow.md)): nothing waits on it yet, so remote capacity shortens the
+line. A land that gets the slot at once runs no pre-check.
+
+- A red pre-check ends the land at once: it leaves the line without taking the slot and exits 1
+  (`✗ not landing PR #42: its check against main@… failed while it waited in line (…)`). One that
+  was stopped by its pull request or hit a merge conflict exits 2. One that ended in an error
+  (GitHub did not take a status, a ship error) says nothing about the code: the land keeps its
+  place, and the slot runs its own full check as if no pre-check had run.
+- A land that wins the slot while its pre-check runs its steps here, or on a remote, waits for it
+  (`… the slot waits for it`) rather than start a second check; a remote run is not cancelled. A
+  pre-check still in line for the lane is stopped instead (`the land got the slot first`), and the
+  slot's own check takes the land's place in the lane, ahead of the optional checks.
+- A green pre-check against the main that is still main is reused as below, and the land merges
+  with no second run. If main moved while it waited, the slot runs the full land check against
+  the new main (`! main moved while PR #42 waited (… → …): checking again against it`).
+- A land that leaves the line for another reason (its pull request moved on, an error) stops its
+  pre-check first.
+
 **The land check.** In the slot the land checks the head merged with the main of that moment. The
 check is the one `ship check` runs, with the same `local-ci` description and no suffix, with three
 differences: in the heavy lane it goes ahead of optional checks, it never runs on GitHub or
-Cloudflare (in a serial line this machine is faster), and on macOS `caffeinate -i` keeps the Mac
-awake while it runs. Only its pull request can stop it: a main that moved is the land's to judge
-before the merge.
+Cloudflare (once the slot is held this machine is faster than a remote's queue; only the pre-check
+may go), and on macOS `caffeinate -i` keeps the Mac awake while it runs (the pre-check too). Only
+its pull request can stop it: a main that moved is the land's to judge before the merge.
 
-**Reuse.** A green `ship check` is not run again when ship's own result for exactly this head and
-this main is a success, and GitHub still shows that same success on the head, posted by a user and
+**Reuse.** A green `ship check` (or the land's own pre-check) is not run again when ship's own
+result for exactly this head and this main is a success (results are kept per head and main, so a
+pre-check against one main and a check against another do not replace each other), and GitHub still shows that same success on the head, posted by a user and
 not a bot. The description is compared as GitHub stores it, so GitHub's 140-character cut does not
 defeat the reuse. The line says `(reused: this head was checked against this main)`. Anything
 else is checked again.
@@ -292,7 +315,11 @@ Exit codes:
 logs are pruned after 14 days, this is not): the pull request (`pr`: the number, given or, for a land
 started with a branch name, read from GitHub once the pull request was found, else `null`; `branch`: the ref
 when it is not a number, so such a line carries both), the `head`, when it joined the line, got the slot and merged (`joinedAt`,
-`slotAt`, `mergedAt`), `endedAt` and the exit `code`. Refusals, early errors and interrupts
+`slotAt`, `mergedAt`), `endedAt`, the exit `code`, `reason` (the land's last `✓`/`✗` line, so that an
+exit 2 or 4 carries its cause; `interrupted` for 130), `pre` (the pre-check: `where` it ran,
+`local`, `github` or `cloudflare`; the `main` it ran against, 7 characters; `ms`; and its `state`, `yielded` when the slot stopped it before it ran;
+`null` when the land did not wait) and `rechecks` (fresh checks in the slot because main had
+moved since this land's previous check). Readers must ignore keys they do not know. Refusals, early errors and interrupts
 (130) write a line too, with the times that were reached; a land whose repository cannot be read
 from the clone writes to `~/.ship/land/unknown.jsonl`. Nothing rotates the file; a line that
 cannot be written costs only that line.
