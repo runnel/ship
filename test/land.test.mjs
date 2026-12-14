@@ -311,6 +311,22 @@ test('a pre-check still in line for the lane when the slot is won yields: the sl
   assert.deepEqual([entry.pre.state, entry.rechecks], ['yielded', 0]);
 });
 
+test('a pre-check that ends in an error keeps the land in line: the slot checks itself and merges', { timeout: 60_000 }, async () => {
+  // The pre-check's queued status is refused once: an error, which says nothing about the code.
+  const s = await setupLand({ steps: COUNTED, ghOptions: { apiFailTimes: { match: 'state=pending', times: 1 } } });
+  const release = await holdSlot(s);
+  const landing = land(s);
+  await waitUntil(() => s.lines.some((l) => l.startsWith('✗ local-ci not started')), 'the pre-check ends in an error');
+  assert.equal((await tickets(s)).length, 1, 'still in line');
+  await release();
+  assert.equal(await landing, 0, s.lines.join('\n'));
+  assert.ok(s.lines.some((l) => l.includes('the slot checks itself')), s.lines.join('\n'));
+  assert.equal(await s.runs(), 1, 'the slot\'s own check ran');
+  assert.equal((await s.merges()).length, 1);
+  const [entry] = await ledger(s);
+  assert.deepEqual([entry.pre.state, entry.rechecks], ['error', 0]);
+});
+
 test('main moved while waiting: the slot runs the full check against the new main', { timeout: 60_000 }, async () => {
   const s = await setupLand({ steps: COUNTED });
   const release = await holdSlot(s);

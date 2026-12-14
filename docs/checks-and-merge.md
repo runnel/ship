@@ -167,7 +167,9 @@ line. A land that gets the slot at once runs no pre-check.
 
 - A red pre-check ends the land at once: it leaves the line without taking the slot and exits 1
   (`✗ not landing PR #42: its check against main@… failed while it waited in line (…)`). One that
-  was stopped by its pull request or hit a merge conflict exits 2; an error exits 4.
+  was stopped by its pull request or hit a merge conflict exits 2. One that ended in an error
+  (GitHub did not take a status, a ship error) says nothing about the code: the land keeps its
+  place, and the slot runs its own full check as if no pre-check had run.
 - A land that wins the slot while its pre-check runs its steps here, or on a remote, waits for it
   (`… the slot waits for it`) rather than start a second check; a remote run is not cancelled. A
   pre-check still in line for the lane is stopped instead (`the land got the slot first`), and the
