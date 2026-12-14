@@ -2,12 +2,12 @@ import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { runCheck as realRunCheck } from '../lib/check.mjs';
+import { runCheck as realRunCheck, checkOnce } from '../lib/check.mjs';
 import { ownerInfo, tryLock } from '../lib/lock.mjs';
 import { firstGate } from '../lib/overflow.mjs';
 import { BUILD_APP, buildVerdict, cloudflareGate, overlayFiles } from '../lib/overflow-cloudflare.mjs';
 import { checkRuns } from '../lib/github.mjs';
-import { fakeGh, git, killQuietly, longLine, setupCheck, spawnCheckLeader, stopBackground, tempDir, tracked, waitUntil } from './helpers.mjs';
+import { fakeGh, git, killQuietly, longLine, prepareCheck, setupCheck, spawnCheckLeader, stopBackground, tempDir, tracked, waitUntil } from './helpers.mjs';
 
 // However a test ends, the lane it held and the check it started end with it.
 afterEach(stopBackground, { timeout: 30_000 });
@@ -511,4 +511,43 @@ test('the build script is the constant ship hands over: strict, from the checkou
   for (const piece of ['locale -a', 'LC_ALL=C.UTF-8', '.ship-run/setup.sh', 'SHIP_GROUPS', 'codeload.github.com/runnel/ship/tar.gz/$sha', 'run-groups', '--config .ship-run/config.mjs', '--files .ship-run/changed-files', '--env .ship-run/env.json', 'tail -n 300']) {
     assert.ok(text.includes(piece), piece);
   }
+});
+
+// --- a land's pre-check on Cloudflare ------------------------------------------------------------
+
+// A pre-check under a long line, its steps counted in <ctl>/runs: → { s, result, runs }.
+async function remotePrecheck(builds) {
+  const ctl = await tempDir('ctl-');
+  const s = await setup({ steps: [`echo run >> ${ctl}/runs`, 'exit 9'], builds });
+  const line = await longLine(s);
+  const p = await prepareCheck(s);
+  const running = checkOnce({ ...p, land: true, precheck: true });
+  let done = false;
+  running.finally(() => { done = true; }).catch(() => {});
+  try {
+    await waitUntil(() => done || says(s, /back in line on this machine/), 'it ends or comes back');
+  } finally {
+    await line.free();
+  }
+  const result = await running;
+  return { s, result, runs: (await readFile(join(ctl, 'runs'), 'utf8').catch(() => '')).split('\n').filter(Boolean).length };
+}
+
+test('a land\'s pre-check takes a red Cloudflare build as its verdict: failure, nothing run here, the build linked', { timeout: 60_000 }, async () => {
+  const { s, result, runs } = await remotePrecheck({ runs: [[{ conclusion: 'failure' }]] });
+  assert.deepEqual([result.state, result.exitCode, result.where], ['failure', 1, 'cloudflare'], s.lines.join('\n'));
+  assert.equal(runs, 0, 'nothing was run here');
+  const last = (await s.statuses()).at(-1);
+  assert.equal(last.state, 'failure');
+  assert.match(last.description, /^red on Cloudflare · vs main@[0-9a-f]{7} · on Cloudflare$/);
+  assert.equal(last.target_url, 'https://example.com/builds/77');
+  assert.ok(says(s, /^✗ the Cloudflare build was red: https:\/\/example\.com\/builds\/77$/), s.lines.join('\n'));
+  await assertPlaceFree(s);
+});
+
+test('a land\'s pre-check whose Cloudflare build was cancelled: back in line here, as before', { timeout: 60_000 }, async () => {
+  const { s, result, runs } = await remotePrecheck({ runs: [[{ conclusion: 'cancelled' }]] });
+  assert.equal(result.where, 'local', s.lines.join('\n'));
+  assert.equal(runs, 1);
+  assert.match(result.description, /^unit: exit 9 failed · vs main@[0-9a-f]{7}$/);
 });

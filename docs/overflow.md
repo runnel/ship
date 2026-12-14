@@ -53,7 +53,12 @@ main, ends in success, ship posts `local-ci` with `· on GitHub` in the descript
 run. Anything else (a red run, a cancelled one, one that is not started after 5 minutes or has no result
 after `timeoutMin`, GitHub not answering, a failed start) sends the check back to its old place in
 line, with a `! … back in line on this machine` line, and this machine gives the verdict. A red on
-GitHub may be GitHub's, so it never reads as a red check. Ctrl-C cancels the run, and so does a pull
+GitHub may be GitHub's, so it never reads as a red check, with one exception: a land's
+[pre-check](checks-and-merge.md#land) takes a run that was red at a step of one of its groups (ship's own
+`✗ <group>: <command>` line in the job's log) as its verdict. It posts `local-ci` failure as
+`<group>: <command> failed · vs main@… · on GitHub`, linked to the run, and the land ends with exit 1. A
+red with no such line (the workflow's setup failed, or the log cannot be read) still goes back in line
+here. Ctrl-C cancels the run, and so does a pull
 request that moves on while it runs, like any check whose result can no longer be used. `ship queue`
 lists the running ones as `on GitHub:` with a link to the run.
 
@@ -148,7 +153,11 @@ skipped build leaves no check run at all. So a build with no check run after 5 m
 `timeoutMin` says. If it starts after all it runs on, and its result is ignored. Green posts `local-ci` with `· on Cloudflare` in the description and a link to the check
 run, from this machine, with your login. Anything else (a red build, a build not started or no result in time, a push that failed, `gh`
 not answering) sends the check back to its old place in line with a `! … back in line on this machine` line,
-and this machine gives the verdict: a red may be Cloudflare's, so it never reads as a red check. Ctrl-C and a
+and this machine gives the verdict: a red may be Cloudflare's, so it never reads as a red check. A land's
+[pre-check](checks-and-merge.md#land) is the exception: it takes a build that completed with `failure` as
+its verdict (`red on Cloudflare · vs main@… · on Cloudflare`, linked to the check run), and the land ends
+with exit 1. ship cannot read the build's log, so a failure of the build's own setup (`setup.sh`, the
+checkout check) reads as red there too; landing again checks again. Ctrl-C and a
 pull request that moves on end the wait, but the build cannot be cancelled without a Cloudflare credential,
 which ship does not have: it runs on and its result is ignored. `ship queue` lists the running ones as
 `on Cloudflare:` with a link to the commit. `ship merge` reads the status like any other.

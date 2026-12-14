@@ -16,7 +16,7 @@ import { postStatus } from '../lib/github.mjs';
 import { judgeLandStatus, parseChecked } from '../lib/merge.mjs';
 import { acquire, ownerInfo, readOwner } from '../lib/lock.mjs';
 import { headLockDir, landDir, slotDir } from '../lib/land-line.mjs';
-import { atTestEnd, commitFiles, fakeGh, git, hangingRemote, makeOrigin, isGone, killQuietly, readPid, setupCheck, statusesOf, stopBackground, tempDir, tracked, waitUntil } from './helpers.mjs';
+import { atTestEnd, commitFiles, fakeGh, git, hangingRemote, longLine, makeOrigin, isGone, killQuietly, readPid, setupCheck, statusesOf, stopBackground, tempDir, tracked, waitUntil } from './helpers.mjs';
 
 afterEach(stopBackground, { timeout: 30_000 });
 
@@ -376,6 +376,31 @@ test('a red pre-check ends the land while it waits: exit 1, the slot never taken
   assert.equal(entry.pre.where, 'local');
   assert.equal(entry.pre.main, (await s.originMain()).slice(0, 7));
   assert.ok(entry.pre.ms >= 0);
+  await release();
+});
+
+test('a pre-check that GitHub found red ends the land the same way: exit 1, no slot, nothing run here, the run in the line', { timeout: 60_000 }, async () => {
+  const ctl = await tempDir('ctl-');
+  const overflow = { workflow: 'ship-check.yml', includedMinutes: 3000, reservePerDay: 60, reserveFloor: 300, minAhead: 1, maxRunning: 1 };
+  const configText = `export default ${JSON.stringify({ repo: 't/r', docsOnly: ['*.md'], checks: [{ name: 'unit', lane: 'heavy', paths: ['src/**'], steps: [`echo run >> ${ctl}/runs`, 'exit 3'] }], overflow })};\n`;
+  const s = await setupLand({
+    configText,
+    ghOptions: { github: {
+      usage: { usageItems: [{ product: 'actions', unitType: 'Minutes', sku: 'Actions Linux', quantity: 100, repositoryName: 'r' }] },
+      runs: [{ conclusion: 'failure' }], jobs: [{ id: 9, conclusion: 'failure', steps: [{ name: 'Run the check groups', conclusion: 'failure' }] }],
+      jobLog: '2026-11-01T01:00:01Z \x1b[31m✗ unit: npm run typecheck (40s)\x1b[0m\n',
+    } },
+  });
+  const release = await holdSlot(s);
+  const line = await longLine(s); // the heavy lane is busy: the pre-check goes to GitHub
+  assert.equal(await land(s), 1, s.lines.join('\n'));
+  assert.ok(s.lines.some((l) => /^✗ unit: npm run typecheck \(40s\): https:\/\//.test(l)), 'the red step and the run');
+  assert.match(s.lines.at(-1), /^✗ not landing PR #7: its check against main@[0-9a-f]{7} failed while it waited in line \(unit: npm run typecheck failed · vs main@[0-9a-f]{7} · on GitHub\)$/);
+  assert.equal(await readFile(join(ctl, 'runs'), 'utf8').catch(() => ''), '', 'nothing was run on this machine');
+  assert.equal((await readOwner(slotDir(s.deps, 't/r'))).pr, 99, 'the holder still has the slot');
+  const [entry] = await ledger(s);
+  assert.deepEqual([entry.code, entry.slotAt, entry.pre.where, entry.pre.state], [1, null, 'github', 'failure']);
+  await line.free();
   await release();
 });
 
