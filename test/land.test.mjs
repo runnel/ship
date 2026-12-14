@@ -519,6 +519,8 @@ test('the same PR and head landing twice: refused; a new head joins the line and
   const second = land(s);
   assert.equal(await first, 2);
   assert.match(s.lines.join('\n'), /✗ not landing PR #7 @ [0-9a-f]{7}: the head of PR #7 moved to [0-9a-f]{7}; run ship land --pr 7 for it/);
+  // Whether the land's probe or its pre-check's saw the new head first, the land ends with that line.
+  assert.doesNotMatch(s.lines.join('\n'), /✗ not landing PR #7: the head/);
   await waitUntil(async () => (await tickets(s)).length === 1, 'the new head waits in line on its own');
   await release();
   assert.equal(await second, 0, s.lines.join('\n'));
