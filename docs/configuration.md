@@ -34,6 +34,11 @@ export default {
 };
 ```
 
+A group with `landRecheckOnly: true` is never selected by the files a pull request changes, and
+needs no `paths`: only `ship land`'s short re-check runs it ([Land](#land), `recheckGroups`). This is
+how a cheap static group (type check, lint, guards) is named without running it a second time in
+every ordinary check. At least one group must not be `landRecheckOnly`.
+
 A changed file that matches no group (and is not docs-only) runs every group, as does any change
 under `.github/` or to `ship.config.mjs`. Globs are anchored at the repository root: `*.md` is a
 root-level file only. A moved file counts as a deletion plus an addition, so both paths are
@@ -71,8 +76,21 @@ land: { deployAfterMin: 60, debounceSec: 120, liveWaitHours: 12 },
   deploy anyway. At most 1440 (a day), and a finite number.
 - `liveWaitHours`: how long a land waits for its merge to be live before it ends with exit 3. At most
   24, because the records of the deploys a land started are kept a day.
+- `recheckGroups`: check group names (no default). When main moved after a land's head was green
+  against it, and the move touches no file of the pull request and none in `recheckOnMainChange`,
+  the land runs only these groups again instead of the full check
+  ([Land](checks-and-merge.md#land), "The short re-check"). Each must name a check group, else a
+  config error. Without the key every move of main runs the full check.
 
-Each must be a positive number; an unknown key in the block is a config error.
+Each number must be positive; an unknown key in the block is a config error.
+
+```js
+checks: [
+  { name: 'static', landRecheckOnly: true, steps: ['npx tsc --noEmit', 'npm run lint'] },
+  { name: 'app', lane: 'heavy', paths: ['src/**'], steps: ['npm test'] },
+],
+land: { recheckGroups: ['static'] },
+```
 
 ## Notify
 

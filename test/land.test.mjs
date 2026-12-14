@@ -13,6 +13,7 @@ import { landDeps, landInSlot, reusable, runLand } from '../lib/land.mjs';
 import { runCheck } from '../lib/check.mjs';
 import { ensureMirror, fetchCommit, mirrorPath } from '../lib/git.mjs';
 import { postStatus } from '../lib/github.mjs';
+import { judgeLandStatus, parseChecked } from '../lib/merge.mjs';
 import { acquire, ownerInfo, readOwner } from '../lib/lock.mjs';
 import { headLockDir, landDir, slotDir } from '../lib/land-line.mjs';
 import { atTestEnd, commitFiles, fakeGh, git, hangingRemote, makeOrigin, isGone, killQuietly, readPid, setupCheck, statusesOf, stopBackground, tempDir, tracked, waitUntil } from './helpers.mjs';
@@ -40,12 +41,12 @@ async function setupLand({ ghOptions = {}, steps, ...opts } = {}) {
 }
 
 // landInSlot as runLand calls it: the mirror already has the head of PR #7.
-async function inSlot(s, { keepBranch = false, deps = {} } = {}) {
+async function inSlot(s, { keepBranch = false, deps = {}, counts = {} } = {}) {
   const d = { ...s.deps, ...deps };
   const mirror = await ensureMirror('t/r', { root: d.mirrorRoot, url: s.origin });
   const headSha = (await git(['rev-parse', 'feat'], s.work)).trim();
   await fetchCommit(mirror, headSha, 7);
-  return landInSlot({ d, repo: 't/r', info: { number: 7, headSha, headRef: 'feat', base: 'main', fork: false, state: 'OPEN' }, main: 'main', mirror, keepBranch });
+  return landInSlot({ d, repo: 't/r', info: { number: 7, headSha, headRef: 'feat', base: 'main', fork: false, state: 'OPEN' }, main: 'main', mirror, keepBranch, counts });
 }
 
 const COUNTED = (ctl) => [`echo run >> ${ctl}/runs`, 'test -f src/x.ts'];
@@ -92,7 +93,7 @@ test('red gives exit 1 and a merge conflict exit 2; neither merges', async () =>
 
 // A clone that adds a commit to the origin's main each time the check's armed step runs, the first
 // `times` times; `checks()` says how often the step ran.
-async function mover(s, times) {
+async function mover(s, times, { path = null, content = null } = {}) {
   const dir = join(await tempDir('mover-'), 'w');
   await git(['clone', '--quiet', s.origin, dir], s.work);
   await git(['config', 'user.name', 't'], dir);
@@ -101,7 +102,7 @@ async function mover(s, times) {
   await s.arm([
     `n=$(cat ${count} 2>/dev/null || echo 0); echo $((n+1)) > ${count}`,
     `if [ "$n" -lt ${times} ]; then`,
-    `  git -C ${dir} pull --quiet --rebase origin main && git -C ${dir} commit --quiet --allow-empty -m "main moves $n" && git -C ${dir} push --quiet origin HEAD:main`,
+    `  git -C ${dir} pull --quiet --rebase origin main && ${path ? `mkdir -p $(dirname ${dir}/${path}) && printf ${JSON.stringify(content ?? '$n\n')} > ${dir}/${path} && git -C ${dir} add -A && ` : ''}git -C ${dir} commit --quiet --allow-empty -m "main moves $n" && git -C ${dir} push --quiet origin HEAD:main`,
     'fi',
     '',
   ].join('\n'));
@@ -125,6 +126,110 @@ test('main that keeps moving: after two more checks the land gives up with exit 
   assert.equal(await m.checks(), 3);
   assert.equal((await s.merges()).length, 0);
   assert.match(s.lines.at(-1), /^✗ not landing PR #7: main kept moving outside the queue \(now main@[0-9a-f]{7} after 2 more checks\); land again$/);
+});
+
+// Two groups: unit (the full check, counted in ctl/runs) and static (landRecheckOnly, counted in
+// ctl/short); both run arm.sh, so a mover can move main from either. `land` is the config's land key.
+const RECHECK_CONFIG = (ctl, { land = { recheckGroups: ['static'] }, staticSteps = [] } = {}) => `export default ${JSON.stringify({
+  repo: 't/r', docsOnly: ['*.md'], recheckOnMainChange: ['db/**'],
+  checks: [
+    { name: 'unit', paths: ['src/**'], steps: [`echo run >> ${ctl}/runs`, 'test -f src/x.ts', `sh ${ctl}/arm.sh`] },
+    { name: 'static', landRecheckOnly: true, steps: [`echo run >> ${ctl}/short`, 'test -f src/x.ts', `sh ${ctl}/arm.sh`, ...staticSteps] },
+  ],
+  ...(land ? { land } : {}),
+})};\n`;
+
+async function setupRecheck(opts = {}) {
+  const ctl = await tempDir('ctl-');
+  await writeFile(join(ctl, 'arm.sh'), '');
+  const s = await setupLand({ configText: RECHECK_CONFIG(ctl, opts) });
+  // setupLand made its own ctl; this config's steps write to this one.
+  return {
+    ...s, ctl,
+    arm: (script) => writeFile(join(ctl, 'arm.sh'), script),
+    runs: async (file = 'runs') => (await readFile(join(ctl, file), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).length,
+  };
+}
+
+test('main moved without touching the PR or recheckOnMainChange: only land.recheckGroups run again', async () => {
+  const s = await setupRecheck();
+  await mover(s, 1);
+  const counts = {};
+  const res = await inSlot(s, { counts });
+  assert.ok(res.merged, s.lines.join('\n'));
+  assert.equal(await s.runs(), 1, 'the full check ran once, before main moved');
+  assert.equal(await s.runs('short'), 1, 'the short re-check ran once, against the moved main');
+  const m0 = (await git(['--git-dir', s.origin, 'rev-parse', `${res.merged.mainSha}^`], s.work)).trim();
+  const [m07, m17] = [m0.slice(0, 7), res.merged.mainSha.slice(0, 7)];
+  assert.match(s.lines.join('\n'), new RegExp(`▸ main moved ${m07} → ${m17} without touching this PR or recheckOnMainChange: a short re-check \\(static\\)`));
+  assert.match(s.lines.join('\n'), /▸ groups: static \(light lane\)/);
+  const last = (await s.statuses()).at(-1);
+  assert.match(last.description, new RegExp(`^static · vs main@${m17} · re-check of main@${m07} green · \\d+s$`));
+  // What the merge gate and a later land's reuse rule read from it: the main it merges onto.
+  const headSha = (await git(['rev-parse', 'feat'], s.work)).trim();
+  assert.deepEqual(parseChecked(last.description), { docsOnly: false, branch: 'main', sha: m17 });
+  assert.equal(judgeLandStatus({ ...last, bot: false }, { pr: 7, headSha, main: 'main', mainSha: res.merged.mainSha }).ok, true);
+  assert.equal(judgeLandStatus({ ...last, bot: false }, { pr: 7, headSha, main: 'main', mainSha: m0 }).ok, false);
+  assert.equal(reusable({ cached: { state: 'success', exitCode: 0, description: last.description, mainSha: res.merged.mainSha }, status: { ...last, bot: false }, mainSha: res.merged.mainSha }), true);
+  assert.equal(counts.rechecks, 1);
+  assert.equal(counts.recheck, 'short');
+  assert.ok(Number.isFinite(counts.recheckMs) && counts.recheckMs >= 0);
+});
+
+test('main moved and gained a file in recheckOnMainChange: the full check runs again', async () => {
+  const s = await setupRecheck();
+  await mover(s, 1, { path: 'db/1.sql' });
+  const counts = {};
+  assert.ok((await inSlot(s, { counts })).merged, s.lines.join('\n'));
+  assert.equal(await s.runs(), 2);
+  assert.equal(await s.runs('short'), 0);
+  assert.match(s.lines.join('\n'), /▸ a full check: main gained db\/1\.sql since main@[0-9a-f]{7}, in recheckOnMainChange/);
+  assert.deepEqual([counts.recheck, counts.recheckMs], ['full', null]);
+});
+
+test('main moved and changed a file the PR changes too: the full check runs again', async () => {
+  const s = await setupRecheck();
+  await mover(s, 1, { path: 'src/x.ts', content: 'x\n' }); // the PR's own content: no conflict, still shared
+  assert.ok((await inSlot(s)).merged, s.lines.join('\n'));
+  assert.equal(await s.runs(), 2);
+  assert.equal(await s.runs('short'), 0);
+  assert.match(s.lines.join('\n'), /▸ a full check: main changed src\/x\.ts since main@[0-9a-f]{7}, which the PR changes too/);
+});
+
+test('no land.recheckGroups: a move of main runs the full check, as before', async () => {
+  const s = await setupRecheck({ land: null });
+  await mover(s, 1);
+  const counts = {};
+  assert.ok((await inSlot(s, { counts })).merged, s.lines.join('\n'));
+  assert.equal(await s.runs(), 2);
+  assert.equal(await s.runs('short'), 0, 'a landRecheckOnly group never runs in a full check');
+  assert.doesNotMatch(s.lines.join('\n'), /a full check:|short re-check/);
+  assert.equal(counts.recheck, 'full');
+});
+
+test('a red short re-check ends the land with exit 1, nothing merged', async () => {
+  const s = await setupRecheck({ staticSteps: ['echo lint; exit 3'] });
+  await mover(s, 1);
+  assert.deepEqual(await inSlot(s), { code: 1 }, s.lines.join('\n'));
+  assert.equal(await s.runs(), 1);
+  assert.equal(await s.runs('short'), 1);
+  assert.equal((await s.merges()).length, 0);
+  const last = (await s.statuses()).at(-1);
+  assert.equal(last.state, 'failure');
+  assert.match(last.description, /^static: echo lint; exit 3 failed · vs main@[0-9a-f]{7} · re-check of main@[0-9a-f]{7} green$/);
+});
+
+test('main moves again during the short re-check: the same decision, from the main the short one was green against', async () => {
+  const s = await setupRecheck();
+  await mover(s, 2);
+  const counts = {};
+  const res = await inSlot(s, { counts });
+  assert.ok(res.merged, s.lines.join('\n'));
+  assert.equal(await s.runs(), 1);
+  assert.equal(await s.runs('short'), 2);
+  const m1 = (await git(['--git-dir', s.origin, 'rev-parse', `${res.merged.mainSha}^`], s.work)).trim();
+  assert.match((await s.statuses()).at(-1).description, new RegExp(`^static · vs main@${res.merged.mainSha.slice(0, 7)} · re-check of main@${m1.slice(0, 7)} green · `));
+  assert.deepEqual([counts.rechecks, counts.recheck], [2, 'short']);
 });
 
 test('reusable: the rule of spec §6.1, case by case', () => {
@@ -341,7 +446,24 @@ test('main moved while waiting: the slot runs the full check against the new mai
   assert.ok(s.lines.includes(`! main moved while PR #7 waited (${before.slice(0, 7)} → ${after.slice(0, 7)}): checking again against it`), s.lines.join('\n'));
   assert.match((await s.statuses()).at(-1).description, new RegExp(`vs main@${after.slice(0, 7)}`));
   const [entry] = await ledger(s);
-  assert.deepEqual([entry.pre.main, entry.pre.state, entry.rechecks], [before.slice(0, 7), 'success', 1]);
+  assert.deepEqual([entry.pre.main, entry.pre.state, entry.rechecks, entry.recheck, entry.recheckMs], [before.slice(0, 7), 'success', 1, 'full', null]);
+});
+
+test('main moved while waiting, harmlessly, with land.recheckGroups: the slot re-checks the green pre-check with those alone', { timeout: 60_000 }, async () => {
+  const s = await setupRecheck();
+  const release = await holdSlot(s);
+  const landing = land(s);
+  await waitUntil(() => greenPosted(s), 'the pre-check is green');
+  const before = await s.originMain();
+  await moveMain(s);
+  const after = await s.originMain();
+  await release();
+  assert.equal(await landing, 0, s.lines.join('\n'));
+  assert.deepEqual([await s.runs(), await s.runs('short')], [1, 1], 'the pre-check ran the full groups, the slot only the short ones');
+  assert.match((await s.statuses()).at(-1).description, new RegExp(`^static · vs main@${after.slice(0, 7)} · re-check of main@${before.slice(0, 7)} green · `));
+  const [entry] = await ledger(s);
+  assert.deepEqual([entry.pre.state, entry.rechecks, entry.recheck], ['success', 1, 'short']);
+  assert.ok(Number.isInteger(entry.recheckMs) && entry.recheckMs >= 0, JSON.stringify(entry));
 });
 
 test('a land that leaves the line for another reason stops its pre-check first', { timeout: 60_000 }, async () => {
