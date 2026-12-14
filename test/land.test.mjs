@@ -234,6 +234,96 @@ const land = tracked((s, { pr = '7', deps = {}, keepBranch = false } = {}) => ru
 const holdSlot = async (s) => atTestEnd(await acquire(slotDir(s.deps, 't/r'), await ownerInfo({ repo: 't/r', pr: 99, headSha: 'f'.repeat(40), land: true })));
 const tickets = async (s) => (await readdir(landDir(s.deps, 't/r')).catch(() => [])).filter((n) => n.startsWith('slot.q-') && n.endsWith('.json'));
 const headOf = async (s, branch = 'feat') => (await git(['rev-parse', branch], s.work)).trim();
+const ledger = async (s, file = 't__r.jsonl') => (await readFile(join(s.deps.stateRoot, 'land', file), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+
+// --- the check while waiting in line (pre-check) ----------------------------------------------
+
+// Adds an empty commit to the origin's main, as a merge outside the queue would.
+async function moveMain(s) {
+  const dir = join(await tempDir('move-'), 'w');
+  await git(['clone', '--quiet', s.origin, dir], s.work);
+  await git(['-c', 'user.name=t', '-c', 'user.email=t@localhost', 'commit', '--quiet', '--allow-empty', '-m', 'main moves'], dir);
+  await git(['push', '--quiet', 'origin', 'HEAD:main'], dir);
+}
+const greenPosted = async (s) => (await s.statuses()).some((x) => x.state === 'success');
+
+test('a red pre-check ends the land while it waits: exit 1, the slot never taken, the cause in the ledger', { timeout: 60_000 }, async () => {
+  const s = await setupLand({ steps: () => ['echo boom; exit 3'] });
+  const release = await holdSlot(s);
+  assert.equal(await land(s), 1, s.lines.join('\n'));
+  assert.match(s.lines.at(-1), /^✗ not landing PR #7: its check against main@[0-9a-f]{7} failed while it waited in line \(unit: echo boom; exit 3 failed · vs main@[0-9a-f]{7}\)$/);
+  assert.equal((await readOwner(slotDir(s.deps, 't/r'))).pr, 99, 'the holder still has the slot');
+  assert.deepEqual(await tickets(s), [], 'it left the line');
+  assert.equal(await readOwner(headLockDir(s.deps, 't/r', await headOf(s))), null);
+  const [entry] = await ledger(s);
+  assert.equal(entry.code, 1);
+  assert.equal(entry.slotAt, null);
+  assert.equal(entry.reason, s.lines.at(-1));
+  assert.equal(entry.pre.state, 'failure');
+  assert.equal(entry.pre.where, 'local');
+  assert.equal(entry.pre.main, (await s.originMain()).slice(0, 7));
+  assert.ok(entry.pre.ms >= 0);
+  await release();
+});
+
+test('a green pre-check against an unchanged main: the slot merges on it with no second run', { timeout: 60_000 }, async () => {
+  const s = await setupLand({ steps: COUNTED });
+  const release = await holdSlot(s);
+  const landing = land(s);
+  await waitUntil(() => greenPosted(s), 'the pre-check is green');
+  await release();
+  assert.equal(await landing, 0, s.lines.join('\n'));
+  assert.equal(await s.runs(), 1, 'checked once, while waiting');
+  assert.ok(s.lines.some((l) => l.includes('(reused: this head was checked against this main)')), s.lines.join('\n'));
+  assert.equal((await s.merges()).length, 1);
+  const [entry] = await ledger(s);
+  assert.deepEqual([entry.pre.state, entry.pre.where, entry.rechecks], ['success', 'local', 0]);
+});
+
+test('the slot adopts a pre-check that is still running: it waits for it, one run, not two', { timeout: 60_000 }, async () => {
+  const s = await setupLand({ steps: (ctl) => [`echo run >> ${ctl}/runs; for i in $(seq 1 600); do test -f ${ctl}/go && exit 0; sleep 0.05; done; exit 1`, 'test -f src/x.ts'] });
+  const release = await holdSlot(s);
+  const landing = land(s);
+  await waitUntil(async () => (await s.runs()) === 1, 'the pre-check runs its step');
+  await release();
+  await waitUntil(() => s.lines.some((l) => l.includes('started while waiting is still running — the slot waits for it')), 'the slot waits for the pre-check');
+  await writeFile(join(s.ctl, 'go'), '');
+  assert.equal(await landing, 0, s.lines.join('\n'));
+  assert.equal(await s.runs(), 1, 'one run');
+  assert.equal((await s.merges()).length, 1);
+});
+
+test('main moved while waiting: the slot runs the full check against the new main', { timeout: 60_000 }, async () => {
+  const s = await setupLand({ steps: COUNTED });
+  const release = await holdSlot(s);
+  const landing = land(s);
+  await waitUntil(() => greenPosted(s), 'the pre-check is green');
+  const before = await s.originMain();
+  await moveMain(s);
+  const after = await s.originMain();
+  await release();
+  assert.equal(await landing, 0, s.lines.join('\n'));
+  assert.equal(await s.runs(), 2, 'the pre-check and one check in the slot');
+  assert.ok(s.lines.includes(`! main moved while PR #7 waited (${before.slice(0, 7)} → ${after.slice(0, 7)}): checking again against it`), s.lines.join('\n'));
+  assert.match((await s.statuses()).at(-1).description, new RegExp(`vs main@${after.slice(0, 7)}`));
+  const [entry] = await ledger(s);
+  assert.deepEqual([entry.pre.main, entry.pre.state, entry.rechecks], [before.slice(0, 7), 'success', 1]);
+});
+
+test('a land that leaves the line for another reason stops its pre-check first', { timeout: 60_000 }, async () => {
+  const s = await setupLand({ steps: (ctl) => [`echo run >> ${ctl}/runs; for i in $(seq 1 600); do sleep 0.05; done`] });
+  const release = await holdSlot(s);
+  const landing = land(s, { deps: { doomedPollMs: 25, doomedConfirmMs: 5 } });
+  await waitUntil(async () => (await s.runs()) === 1, 'the pre-check runs its step');
+  await s.setPr({ state: 'CLOSED' });
+  assert.equal(await landing, 2, s.lines.join('\n'));
+  assert.match(s.lines.at(-1), /^✗ not landing PR #7 @ [0-9a-f]{7}: PR #7 was closed$/);
+  assert.ok(s.lines.some((l) => /^✗ stopped checking PR #7 @ [0-9a-f]{7}: PR #7 was closed \(no verdict posted\)$/.test(l)), s.lines.join('\n'));
+  assert.equal((await ledger(s))[0].reason, s.lines.at(-1));
+  assert.equal(await readOwner(headLockDir(s.deps, 't/r', await headOf(s))), null);
+  await release();
+});
+
 
 test('refused without a status: a fork, a PR that is not open, one into another branch, a detached HEAD', async () => {
   for (const [prOverrides, text] of [
@@ -312,9 +402,10 @@ test('an optional ship check of the same head: the land waits for it outside the
 
 test('lands go in arrival order, a dead waiter is skipped, and the next check runs on the main the first one made', { timeout: 90_000 }, async () => {
   const s = await setupLand();
-  // PR #8 adds src/z.ts on a branch from main: its check passes only if it sees PR #7's src/x.ts on main.
+  // PR #8 adds src/z.ts (and the same src/x.ts, so that its check while waiting is green too) on a
+  // branch from main: its check in the slot must run against the main PR #7 made.
   await git(['checkout', '--quiet', '-b', 'feat2', 'main'], s.work);
-  const head8 = await commitFiles(s.work, { 'src/z.ts': 'z\n' }, 'feat2');
+  const head8 = await commitFiles(s.work, { 'src/x.ts': 'x\n', 'src/z.ts': 'z\n' }, 'feat2');
   await git(['push', '--quiet', s.origin, 'feat2'], s.work);
   await git(['checkout', '--quiet', 'feat'], s.work);
   const gh8 = await fakeGh(await tempDir(), { pr: { number: 8, headRefOid: head8, headRefName: 'feat2', baseRefName: 'main', isCrossRepository: false, state: 'OPEN' }, origin: s.origin, squash: true, liveStatuses: true });
@@ -353,18 +444,18 @@ test('red frees the slot and the head lock; so does a time limit hit in the slot
 
 // runLand in a child process that leads its own process group, as bin/ship.mjs makes ship do.
 // `out.text` is what it prints; `exited` resolves with its exit code; the test's end kills the group.
-function spawnLand(s, { pollMs = 10 } = {}) {
+function spawnLand(s, { pollMs = 10, precheck = true } = {}) {
   const script = `
 import { runLand } from ${JSON.stringify(new URL('../lib/land.mjs', import.meta.url).href)};
 import { isInterrupted } from ${JSON.stringify(new URL('../lib/interrupt.mjs', import.meta.url).href)};
 const a = JSON.parse(process.argv[1]);
-const deps = { gh: a.gh, remoteUrl: () => a.origin, mirrorRoot: a.mirrorRoot, tmpRoot: a.tmpRoot, logRoot: a.logRoot, stateRoot: a.stateRoot, pollMs: a.pollMs ?? 10,
+const deps = { gh: a.gh, remoteUrl: () => a.origin, mirrorRoot: a.mirrorRoot, tmpRoot: a.tmpRoot, logRoot: a.logRoot, stateRoot: a.stateRoot, pollMs: a.pollMs ?? 10, precheck: a.precheck,
   keepAwake: () => ({ stop() {} }), out: (l) => process.stdout.write(l + '\\n') };
 let code;
 try { code = await runLand({ cwd: a.cwd, pr: '7', deps }); } catch (e) { code = e?.aborted || isInterrupted() ? 130 : 1; }
 process.exitCode = code;
 `;
-  const args = JSON.stringify({ gh: s.gh, origin: s.origin, cwd: s.work, mirrorRoot: s.deps.mirrorRoot, tmpRoot: s.deps.tmpRoot, logRoot: s.deps.logRoot, stateRoot: s.deps.stateRoot, pollMs });
+  const args = JSON.stringify({ gh: s.gh, origin: s.origin, cwd: s.work, mirrorRoot: s.deps.mirrorRoot, tmpRoot: s.deps.tmpRoot, logRoot: s.deps.logRoot, stateRoot: s.deps.stateRoot, pollMs, precheck });
   const child = spawn(process.execPath, ['--input-type=module', '-e', script, args], { detached: true, stdio: ['ignore', 'pipe', 'inherit'] });
   atTestEnd(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } });
   const out = { text: '' };
@@ -376,7 +467,8 @@ test('an interrupt while only queued leaves the line and posts no status', { tim
   const s = await setupLand();
   const release = await holdSlot(s);
   // A poll longer than the test: the land's main flow cannot see the interrupt before the process exits.
-  const l = spawnLand(s, { pollMs: 20_000 });
+  // No pre-check: this is the wait alone (a pre-check's interrupt is a check's, see check.test.mjs).
+  const l = spawnLand(s, { pollMs: 20_000, precheck: false });
   await waitUntil(() => l.out.text.includes('waiting in the land line'), 'the land waits in line');
   process.kill(-l.child.pid, 'SIGINT');
   assert.equal(await l.exited, 130);
@@ -404,19 +496,20 @@ test('an interrupt during the land check posts error, frees the slot and the hea
   assert.equal((await ledger(s)).at(-1).code, 130, 'an interrupted land is in the ledger too');
 });
 
-const ledger = async (s, file = 't__r.jsonl') => (await readFile(join(s.deps.stateRoot, 'land', file), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
-
 test('a PR with nothing to deploy is done at the merge, and every land leaves one ledger line, refused ones too', async () => {
   const s = await setupLand();
   assert.equal(await land(s), 0, s.lines.join('\n'));
   assert.match(s.lines.at(-1), /^✓ PR #7 landed as [0-9a-f]{7}: it touches no deployable and adds no migration, so it is done at the merge$/);
   const [entry] = await ledger(s);
   assert.deepEqual([entry.pr, entry.head, entry.code], [7, await headOf(s), 0]);
+  assert.match(entry.reason, /^✓ PR #7 landed as [0-9a-f]{7}/);
+  assert.deepEqual([entry.pre, entry.rechecks], [null, 0], 'the slot was free: no check while waiting');
   for (const k of ['joinedAt', 'slotAt', 'mergedAt', 'endedAt']) assert.ok(!Number.isNaN(Date.parse(entry[k])), k);
   assert.equal(await land(s), 2, 'the PR is merged now: refused');
   const lines = await ledger(s);
   assert.equal(lines.length, 2, 'appended, not replaced');
   assert.deepEqual([lines[1].pr, lines[1].code, lines[1].joinedAt], [7, 2, null]);
+  assert.equal(lines[1].reason, '✗ not landing: PR #7 is merged', 'a refusal carries its cause');
   // a branch ref goes in its own field, and a detached HEAD is a land too
   const b = await setupLand();
   assert.equal(await runLand({ cwd: b.work, deps: b.deps }), 0, b.lines.join('\n'));

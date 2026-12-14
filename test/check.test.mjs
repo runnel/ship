@@ -332,12 +332,23 @@ test('checkOnce marks a merge conflict as one; a result is written for reuse unl
   assert.equal(result.state, 'failure');
   assert.equal(result.conflict, true);
   await writeResult(p.d, 't/r', p.info.headSha, result, p.mainSha);
-  const back = await readResult(p.d, 't/r', p.info.headSha);
+  const back = await readResult(p.d, 't/r', p.info.headSha, p.mainSha);
   assert.equal(back.mainSha, p.mainSha);
   assert.equal(back.description, result.description);
   assert.ok(back.at > 0);
   await writeResult(p.d, 't/r', 'b'.repeat(40), { state: 'stopped', description: 'x', exitCode: 2 }, p.mainSha);
-  assert.equal(await readResult(p.d, 't/r', 'b'.repeat(40)), null, 'a stopped check leaves nothing to reuse');
+  assert.equal(await readResult(p.d, 't/r', 'b'.repeat(40), p.mainSha), null, 'a stopped check leaves nothing to reuse');
+});
+
+test('the result cache is keyed by head and main: two mains of one head keep their own result', async () => {
+  const s = await setup();
+  const p = await prepareCheck(s);
+  const other = 'e'.repeat(40);
+  await writeResult(p.d, 't/r', p.info.headSha, { state: 'failure', description: 'red vs old', exitCode: 1 }, other);
+  await writeResult(p.d, 't/r', p.info.headSha, { state: 'success', description: 'green vs new', exitCode: 0 }, p.mainSha);
+  assert.equal((await readResult(p.d, 't/r', p.info.headSha, other)).description, 'red vs old');
+  assert.equal((await readResult(p.d, 't/r', p.info.headSha, p.mainSha)).description, 'green vs new');
+  assert.equal(await readResult(p.d, 't/r', p.info.headSha, 'f'.repeat(40)), null, 'no result against a main never checked');
 });
 
 test('readResult gives null for a torn or malformed file, not a rejection', async () => {
@@ -346,8 +357,8 @@ test('readResult gives null for a torn or malformed file, not a rejection', asyn
   const dir = join(p.d.tmpRoot, 'checks');
   await mkdir(dir, { recursive: true });
   for (const [sha, text] of [['c', '{ "state": "succ'], ['d', ''], ['e', 'null']]) {
-    await writeFile(join(dir, `t__r__${sha.repeat(40)}.json`), text);
-    assert.equal(await readResult(p.d, 't/r', sha.repeat(40)), null, JSON.stringify(text));
+    await writeFile(join(dir, `t__r__${sha.repeat(40)}__${p.mainSha}.json`), text);
+    assert.equal(await readResult(p.d, 't/r', sha.repeat(40), p.mainSha), null, JSON.stringify(text));
   }
 });
 

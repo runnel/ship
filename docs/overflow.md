@@ -28,7 +28,9 @@ overflow: {
 says so. It goes when `minAhead` waiters are ahead of it and a place is free. The line is looked at
 when the check arrives and once a minute while it waits, so a place that comes free does not stay
 empty. `ship check --github` goes without looking at the line, to measure a run; every other rule
-holds. A check goes at most once.
+holds. A check goes at most once. A `ship land` check goes only while the land waits in line
+(its [pre-check](checks-and-merge.md#land)); the check a land runs once it holds the slot never
+goes.
 
 **The reserve.** The minutes are shared with everything else the account runs on Actions, and if they
 run out, that stops too. So a run starts only if
