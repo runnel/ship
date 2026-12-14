@@ -533,20 +533,10 @@ async function remotePrecheck(builds) {
   return { s, result, runs: (await readFile(join(ctl, 'runs'), 'utf8').catch(() => '')).split('\n').filter(Boolean).length };
 }
 
-test('a land\'s pre-check takes a red Cloudflare build as its verdict: failure, nothing run here, the build linked', { timeout: 60_000 }, async () => {
-  const { s, result, runs } = await remotePrecheck({ runs: [[{ conclusion: 'failure' }]] });
-  assert.deepEqual([result.state, result.exitCode, result.where], ['failure', 1, 'cloudflare'], s.lines.join('\n'));
-  assert.equal(runs, 0, 'nothing was run here');
-  const last = (await s.statuses()).at(-1);
-  assert.equal(last.state, 'failure');
-  assert.match(last.description, /^red on Cloudflare · vs main@[0-9a-f]{7} · on Cloudflare$/);
-  assert.equal(last.target_url, 'https://example.com/builds/77');
-  assert.ok(says(s, /^✗ the Cloudflare build was red: https:\/\/example\.com\/builds\/77$/), s.lines.join('\n'));
-  await assertPlaceFree(s);
-});
-
-test('a land\'s pre-check whose Cloudflare build was cancelled: back in line here, as before', { timeout: 60_000 }, async () => {
-  const { s, result, runs } = await remotePrecheck({ runs: [[{ conclusion: 'cancelled' }]] });
+// ship cannot read a build's log, so it cannot tell a red step from a failure of the build itself (a
+// checkout that another push overtook, a ship commit that cannot be fetched): a pre-check does not take it.
+for (const conclusion of ['failure', 'cancelled']) test(`a land's pre-check whose Cloudflare build ended as ${conclusion}: back in line here, as before`, { timeout: 60_000 }, async () => {
+  const { s, result, runs } = await remotePrecheck({ runs: [[{ conclusion }]] });
   assert.equal(result.where, 'local', s.lines.join('\n'));
   assert.equal(runs, 1);
   assert.match(result.description, /^unit: exit 9 failed · vs main@[0-9a-f]{7}$/);
