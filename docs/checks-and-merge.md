@@ -175,8 +175,9 @@ line. A land that gets the slot at once runs no pre-check.
   pre-check still in line for the lane is stopped instead (`the land got the slot first`), and the
   slot's own check takes the land's place in the lane, ahead of the optional checks.
 - A green pre-check against the main that is still main is reused as below, and the land merges
-  with no second run. If main moved while it waited, the slot runs the full land check against
-  the new main (`! main moved while PR #42 waited (… → …): checking again against it`).
+  with no second run. If main moved while it waited, the slot checks again against the new main
+  (`! main moved while PR #42 waited (… → …): checking again against it`): the full land check, or
+  a short re-check (below).
 - A land that leaves the line for another reason (its pull request moved on, an error) stops its
   pre-check first.
 
@@ -186,6 +187,34 @@ differences: in the heavy lane it goes ahead of optional checks, it never runs o
 Cloudflare (once the slot is held this machine is faster than a remote's queue; only the pre-check
 may go), and on macOS `caffeinate -i` keeps the Mac awake while it runs (the pre-check too). Only
 its pull request can stop it: a main that moved is the land's to judge before the merge.
+
+**The short re-check.** With `land.recheckGroups` in main's config
+([Land](configuration.md#land)), a land whose head was green against an earlier main (its pre-check,
+or a check in the slot before main moved outside the queue) may check only those groups against the
+new main. It does so when all of these hold, and runs the full land check otherwise:
+
+- the earlier main is an ancestor of the new one;
+- none of the files main changed in between matches `recheckOnMainChange`, or is `ship.config.mjs`
+  or under `.github/` (they define the checks);
+- none of them is a file the pull request changes (its head against the merge base);
+- the pull request is not docs-only (a docs-only one needs no check: it passes at once).
+
+A git error while comparing the two mains is a reason for the full check, not an error.
+
+The line says `▸ main moved … → … without touching this PR or recheckOnMainChange: a short re-check
+(static)`, or `▸ a full check: …` with the reason. The short re-check runs those groups on the head
+merged with the new main, in the light lane at the land's priority, and never on a remote. Its
+`local-ci` says so: `static · vs main@<new> · re-check of main@<earlier> green · 1m02s`, which the
+merge gate and the reuse rule read like any other check against `main@<new>`. A red one ends the
+land with exit 1. If main moves again during it, the same decision is made from the main it was
+green against, up to the same two re-checks.
+
+What it does not catch: two pull requests that share no file and clash only when they run together
+(one changes what a function returns, the other calls it from a new file, and only a test sees it).
+Both checked green on their own, neither touches the other's files, so the second one lands on a
+short re-check. The next land's full check sees the break, red, on main. A repository where that
+risk is not acceptable leaves `recheckGroups` out, or adds the shared paths to
+`recheckOnMainChange`.
 
 **Reuse.** A green `ship check` (or the land's own pre-check) is not run again when ship's own
 result for exactly this head and this main is a success (results are kept per head and main, so a
@@ -203,7 +232,8 @@ nothing merged. A main that moved does not stop a land; it is dealt with below.
 too, so the two never overlap. Under it, ship fetches main again:
 
 - If main is no longer the commit that was checked, the land checks again against the new main
-  (`! main moved outside the queue`). After two re-checks it gives up: exit 2, land again.
+  (`! main moved outside the queue`), in full or as a short re-check (above). After two re-checks
+  it gives up: exit 2, land again.
 - The pull request is read again: it must be open, aimed at the default branch (one that is not
   is treated as moved on, exit 2) and at the checked head.
 - The `local-ci` on that head is read again and compared in full: a success, not from a bot, for
@@ -318,8 +348,9 @@ when it is not a number, so such a line carries both), the `head`, when it joine
 `slotAt`, `mergedAt`), `endedAt`, the exit `code`, `reason` (the land's last `✓`/`✗` line, so that an
 exit 2 or 4 carries its cause; `interrupted` for 130), `pre` (the pre-check: `where` it ran,
 `local`, `github` or `cloudflare`; the `main` it ran against, 7 characters; `ms`; and its `state`, `yielded` when the slot stopped it before it ran;
-`null` when the land did not wait) and `rechecks` (fresh checks in the slot because main had
-moved since this land's previous check). Readers must ignore keys they do not know. Refusals, early errors and interrupts
+`null` when the land did not wait), `rechecks` (fresh checks in the slot because main had
+moved since this land's previous check), `recheck` (the most any of them ran: `none`, `short` or
+`full`) and `recheckMs` (the time the short re-checks took, `null` when none ran). Readers must ignore keys they do not know. Refusals, early errors and interrupts
 (130) write a line too, with the times that were reached; a land whose repository cannot be read
 from the clone writes to `~/.ship/land/unknown.jsonl`. Nothing rotates the file; a line that
 cannot be written costs only that line.

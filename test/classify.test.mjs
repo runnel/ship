@@ -41,3 +41,16 @@ test('the lane is heavy when any selected group is heavy', () => {
   assert.equal(laneFor(['db'], config), 'light');
   assert.equal(laneFor(['db', 'app'], config), 'heavy');
 });
+
+test('a landRecheckOnly group is never selected: not by its paths, not by "all", not as the fallback', () => {
+  const c = validateConfig({
+    repo: 'acme/app',
+    checks: [
+      { name: 'static', landRecheckOnly: true, paths: ['src/**'], steps: ['true'] },
+      { name: 'unit', paths: ['src/**'], steps: ['true'] },
+    ],
+  });
+  assert.deepEqual(classify(['src/a.ts'], c).groups, ['unit']);
+  assert.deepEqual(classify(['ship.config.mjs'], c).groups, ['unit']);
+  assert.deepEqual(classify(['package.json'], c).groups, ['unit']);
+});

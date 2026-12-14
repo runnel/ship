@@ -169,8 +169,8 @@ test('liveHost is checked even without probes', () => {
 });
 
 test('land: defaults, positive numbers, no unknown keys', () => {
-  assert.deepEqual(validateConfig(base).land, { deployAfterMin: 60, debounceSec: 120, liveWaitHours: 12 });
-  assert.deepEqual(validateConfig({ ...base, land: { debounceSec: 30 } }).land, { deployAfterMin: 60, debounceSec: 30, liveWaitHours: 12 });
+  assert.deepEqual(validateConfig(base).land, { deployAfterMin: 60, debounceSec: 120, liveWaitHours: 12, recheckGroups: null });
+  assert.deepEqual(validateConfig({ ...base, land: { debounceSec: 30 } }).land, { deployAfterMin: 60, debounceSec: 30, liveWaitHours: 12, recheckGroups: null });
   assert.equal(validateConfig({ ...base, land: { liveWaitHours: 0.5 } }).land.liveWaitHours, 0.5);
   assert.throws(() => validateConfig({ ...base, land: { deployAfterMin: 0 } }), /land: deployAfterMin must be a positive number/);
   assert.throws(() => validateConfig({ ...base, land: { soon: 1 } }), /land: unknown key soon/);
@@ -180,4 +180,24 @@ test('land: defaults, positive numbers, no unknown keys', () => {
   assert.throws(() => validateConfig({ ...base, land: { deployAfterMin: Infinity } }), /land: deployAfterMin must be at most 1440/);
   assert.throws(() => validateConfig({ ...base, land: { liveWaitHours: 25 } }), /land: liveWaitHours must be at most 24 \(deploy records are kept a day\)/);
   assert.throws(() => validateConfig({ ...base, land: 5 }), ConfigError);
+});
+
+test('land.recheckGroups: existing check groups, in config order; landRecheckOnly groups', () => {
+  const checks = [
+    { name: 'static', landRecheckOnly: true, steps: ['npm run lint'] },
+    { name: 'unit', paths: ['src/**'], steps: ['npm test'] },
+  ];
+  const c = validateConfig({ ...base, checks, land: { recheckGroups: ['unit', 'static'] } });
+  assert.deepEqual(c.land.recheckGroups, ['static', 'unit']);
+  assert.equal(c.checks[0].landRecheckOnly, true);
+  assert.deepEqual(c.checks[0].paths, [], 'a landRecheckOnly group needs no paths');
+  assert.equal(c.checks[1].landRecheckOnly, false);
+  assert.throws(() => validateConfig({ ...base, checks, land: { recheckGroups: ['static', 'lint'] } }), /land: recheckGroups names no check group: lint/);
+  assert.throws(() => validateConfig({ ...base, land: { recheckGroups: [] } }), /land: recheckGroups must be a non-empty array/);
+  assert.throws(() => validateConfig({ ...base, land: { recheckGroups: 'unit' } }), ConfigError);
+  assert.throws(() => validateConfig({ ...base, checks: [{ ...checks[1], landRecheckOnly: 'yes' }] }), /landRecheckOnly must be true or false/);
+  assert.throws(() => validateConfig({ ...base, checks: [checks[0]] }), /at least one group must not be landRecheckOnly/);
+  assert.throws(() => validateConfig({ ...base, checks: [{ name: 'x', steps: ['true'] }, checks[1]] }), /check x: paths must be a non-empty array/);
+  assert.deepEqual(validateConfig({ ...base, checks: [{ ...checks[0], paths: [] }, checks[1]] }).checks[0].paths, []);
+  assert.throws(() => validateConfig({ ...base, checks: [{ ...checks[0], lane: 'heavy' }, checks[1]], land: { recheckGroups: ['static'] } }), /recheckGroups must be light-lane groups.*: static/);
 });
