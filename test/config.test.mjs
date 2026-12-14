@@ -198,4 +198,6 @@ test('land.recheckGroups: existing check groups, in config order; landRecheckOnl
   assert.throws(() => validateConfig({ ...base, checks: [{ ...checks[1], landRecheckOnly: 'yes' }] }), /landRecheckOnly must be true or false/);
   assert.throws(() => validateConfig({ ...base, checks: [checks[0]] }), /at least one group must not be landRecheckOnly/);
   assert.throws(() => validateConfig({ ...base, checks: [{ name: 'x', steps: ['true'] }, checks[1]] }), /check x: paths must be a non-empty array/);
+  assert.deepEqual(validateConfig({ ...base, checks: [{ ...checks[0], paths: [] }, checks[1]] }).checks[0].paths, []);
+  assert.throws(() => validateConfig({ ...base, checks: [{ ...checks[0], lane: 'heavy' }, checks[1]], land: { recheckGroups: ['static'] } }), /recheckGroups must be light-lane groups.*: static/);
 });

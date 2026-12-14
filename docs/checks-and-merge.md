@@ -194,9 +194,12 @@ or a check in the slot before main moved outside the queue) may check only those
 new main. It does so when all of these hold, and runs the full land check otherwise:
 
 - the earlier main is an ancestor of the new one;
-- none of the files main changed in between matches `recheckOnMainChange`;
+- none of the files main changed in between matches `recheckOnMainChange`, or is `ship.config.mjs`
+  or under `.github/` (they define the checks);
 - none of them is a file the pull request changes (its head against the merge base);
 - the pull request is not docs-only (a docs-only one needs no check: it passes at once).
+
+A git error while comparing the two mains is a reason for the full check, not an error.
 
 The line says `▸ main moved … → … without touching this PR or recheckOnMainChange: a short re-check
 (static)`, or `▸ a full check: …` with the reason. The short re-check runs those groups on the head

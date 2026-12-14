@@ -35,7 +35,7 @@ export default {
 ```
 
 A group with `landRecheckOnly: true` is never selected by the files a pull request changes, and
-needs no `paths`: only `ship land`'s short re-check runs it ([Land](#land), `recheckGroups`). This is
+needs no `paths` (none, or `[]`): only `ship land`'s short re-check runs it ([Land](#land), `recheckGroups`). This is
 how a cheap static group (type check, lint, guards) is named without running it a second time in
 every ordinary check. At least one group must not be `landRecheckOnly`.
 
@@ -80,7 +80,8 @@ land: { deployAfterMin: 60, debounceSec: 120, liveWaitHours: 12 },
   against it, and the move touches no file of the pull request and none in `recheckOnMainChange`,
   the land runs only these groups again instead of the full check
   ([Land](checks-and-merge.md#land), "The short re-check"). Each must name a check group, else a
-  config error. Without the key every move of main runs the full check.
+  config error, and each must be a light-lane group (the short re-check runs in the light lane).
+  Without the key every move of main runs the full check.
 
 Each number must be positive; an unknown key in the block is a config error.
 

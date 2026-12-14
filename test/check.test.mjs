@@ -4,8 +4,9 @@ import { writeFileSync } from 'node:fs';
 import { mkdir, readdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runCheck, checkOnce, readResult, writeResult } from '../lib/check.mjs';
-import { setupCheck as setup, CONFIG, git, tempDir, commitFiles, fakeGh, statusesOf, prepareCheck } from './helpers.mjs';
+import { runCheck, checkOnce, readResult, writeResult, recheckScope } from '../lib/check.mjs';
+import { validateConfig } from '../lib/config.mjs';
+import { setupCheck as setup, CONFIG, git, tempDir, commitFiles, fakeGh, statusesOf, prepareCheck, makeOrigin } from './helpers.mjs';
 
 test('a green check of the PR merged with main', async () => {
   const s = await setup();
@@ -408,4 +409,29 @@ test('land mode names ship land in the advice of a post that failed or a head th
   const pl = await prepareCheck(plain);
   await checkOnce(pl);
   assert.ok(plain.lines.includes('! the PR head moved to ddddddd during the check — run ship check again for it'), plain.lines.join('\n'));
+});
+
+test('recheckScope: a short re-check only when main moved past the green main without touching the PR, recheckOnMainChange or the gate', async () => {
+  const { work } = await makeOrigin({ 'a.txt': 'a\n', 'src/x.ts': 'x\n' });
+  const mirror = join(work, '.git');
+  const config = validateConfig({
+    repo: 't/r', recheckOnMainChange: ['db/**'],
+    checks: [{ name: 'static', landRecheckOnly: true, steps: ['true'] }, { name: 'unit', paths: ['src/**'], steps: ['true'] }],
+    land: { recheckGroups: ['static'] },
+  });
+  const m0 = (await git(['rev-parse', 'HEAD'], work)).trim();
+  const scope = (mainSha, extra = {}) => recheckScope({ mirror, config, main: 'main', base: m0, mainSha, prFiles: ['src/x.ts'], ...extra });
+  const unrelated = await commitFiles(work, { 'other/y.ts': 'y\n' }, 'unrelated');
+  assert.deepEqual(await scope(unrelated), { groups: ['static'] }, 'a file the PR does not change');
+  assert.deepEqual(await recheckScope({ mirror, config: validateConfig({ ...config, land: {} }), main: 'main', base: m0, mainSha: unrelated, prFiles: [] }), { full: null });
+  const shared = await commitFiles(work, { 'src/x.ts': 'x2\n' }, 'shared');
+  assert.match((await scope(shared)).full, /main changed src\/x\.ts since main@[0-9a-f]{7}, which the PR changes too/);
+  const stale = await commitFiles(work, { 'db/1.sql': 's\n' }, 'db');
+  assert.match((await scope(stale, { base: shared })).full, /main gained db\/1\.sql .* in recheckOnMainChange/);
+  const gate = await commitFiles(work, { 'ship.config.mjs': 'export default {};\n', '.github/w.yml': 'w\n' }, 'gate');
+  assert.match((await scope(gate, { base: stale })).full, /main changed \.github\/w\.yml, ship\.config\.mjs since .*, which defines the checks/);
+  await git(['checkout', '--quiet', '-b', 'side', m0], work);
+  const side = await commitFiles(work, { 'z.txt': 'z\n' }, 'side');
+  assert.match((await scope(side, { base: unrelated })).full, /main no longer contains main@[0-9a-f]{7}, the main it was green against/);
+  assert.match((await scope(side, { base: 'f'.repeat(40) })).full, /^could not compare main@fffffff with main@[0-9a-f]{7} \(/, 'a git error is a full check, not an error');
 });

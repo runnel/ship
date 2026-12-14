@@ -176,6 +176,14 @@ test('main moved without touching the PR or recheckOnMainChange: only land.reche
   assert.ok(Number.isFinite(counts.recheckMs) && counts.recheckMs >= 0);
 });
 
+test('main moved and changed a file the PR does not change: still only the short re-check', async () => {
+  const s = await setupRecheck();
+  await mover(s, 1, { path: 'other/y.ts' });
+  const counts = {};
+  assert.ok((await inSlot(s, { counts })).merged, s.lines.join('\n'));
+  assert.deepEqual([await s.runs(), await s.runs('short'), counts.recheck], [1, 1, 'short']);
+});
+
 test('main moved and gained a file in recheckOnMainChange: the full check runs again', async () => {
   const s = await setupRecheck();
   await mover(s, 1, { path: 'db/1.sql' });
