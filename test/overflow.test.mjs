@@ -2,13 +2,13 @@ import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFile, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { runCheck as realRunCheck, checkOnce } from '../lib/check.mjs';
+import { runCheck as realRunCheck, checkOnce, writeResult } from '../lib/check.mjs';
 import { capture } from '../lib/proc.mjs';
 import { acquire, ownerInfo, tryLock } from '../lib/lock.mjs';
 import { minutesUsed, daysLeftInMonth, reserveVerdict, recentRuns, overflowGate, PENDING_WINDOW_MS } from '../lib/overflow.mjs';
 import { runGroupsHere } from '../lib/run-groups.mjs';
 import { validateConfig, ConfigError } from '../lib/config.mjs';
-import { LANE_PRIORITY } from '../lib/shared.mjs';
+import { LANE_PRIORITY, checkKey } from '../lib/shared.mjs';
 import { atTestEnd, prepareCheck, commitFiles, fakeGh, git, killQuietly, longLine, makeOrigin, setupCheck, spawnCheckLeader, stopBackground, tempDir, tracked, waitUntil } from './helpers.mjs';
 
 // However a test ends, the lane it held and the check it started end with it.
@@ -625,6 +625,74 @@ test('a land\'s pre-check may overflow like an optional check; in the slot the s
   assert.equal(here.where, 'local');
   assert.equal((await dispatches(slot)).length, 0);
   assert.equal((await billingReads(slot)).length, 0);
+});
+
+// A red step in the GitHub run, as ship's own line in the job's log.
+const RED_RUN = (line = 'unit: npm test (3s)') => ({
+  usage: LOTS_LEFT, runs: [{ conclusion: 'failure' }], jobs: [{ id: 9, conclusion: 'failure', steps: [{ name: 'Run the check groups', conclusion: 'failure' }] }],
+  jobLog: `2026-11-01T01:00:00Z ok\n2026-11-01T01:00:01Z \x1b[31m✗ ${line}\x1b[0m\n`,
+});
+
+// A pre-check under a long line, its steps counted in <root>/runs: → { result, runs, s }.
+async function remotePrecheck(github) {
+  const ctl = await tempDir('ctl-');
+  const s = await setup({ steps: [`echo run >> ${ctl}/runs`, 'exit 9'], github });
+  const line = await longLine(s);
+  const p = await prepareCheck(s);
+  const deps = { ...p.d, githubQueueMs: 30, githubBlindMs: 30 };
+  const running = checkOnce({ ...p, d: deps, land: true, precheck: true });
+  let done = false;
+  running.finally(() => { done = true; }).catch(() => {});
+  try {
+    await waitUntil(() => done || says(s, /back in line on this machine/), 'it ends or comes back'); // the line stays long until then
+  } finally {
+    await line.free();
+  }
+  const result = await running;
+  return { s, result, runs: (await readFile(join(ctl, 'runs'), 'utf8').catch(() => '')).split('\n').filter(Boolean).length };
+}
+
+test('a land\'s pre-check takes a red step on GitHub as its verdict: failure, nothing run here, the run linked', { timeout: 60_000 }, async () => {
+  const { s, result, runs } = await remotePrecheck(RED_RUN());
+  assert.deepEqual([result.state, result.exitCode, result.where], ['failure', 1, 'github'], s.lines.join('\n'));
+  assert.equal(runs, 0, 'the red step was not run again here');
+  const last = (await s.statuses()).at(-1);
+  assert.equal(last.state, 'failure');
+  assert.match(last.description, /^unit: npm test failed · vs main@[0-9a-f]{7} · on GitHub$/);
+  assert.match(last.target_url, /^https:\/\//, 'the verdict links to the run');
+  assert.ok(says(s, /^✗ unit: npm test \(3s\): https:\/\//), s.lines.join('\n'));
+  assert.ok(!says(s, /back in line/));
+  assert.equal((await dispatches(s)).length, 1);
+  await assertPlaceFree(s);
+});
+
+for (const [name, github] of [
+  ['the run is cancelled', { usage: LOTS_LEFT, runs: [{ conclusion: 'cancelled' }] }],
+  ['the run failed with no red step of a group', { ...RED_RUN('not check groups of that config: unit') }],
+  ['the run failed and its log cannot be read', { usage: LOTS_LEFT, runs: [{ conclusion: 'failure' }] }],
+  ['a step ran out of time on the runner', { ...RED_RUN(), jobLog: '2026-11-01T01:00:01Z ✗ unit: npm test (30m00s)\n2026-11-01T01:00:01Z   ✗ timed out after 1800s\n' }],
+]) {
+  test(`a land's pre-check where ${name}: back in line here, as before`, { timeout: 60_000 }, async () => {
+    const { s, result, runs } = await remotePrecheck(github);
+    assert.equal(result.where, 'local', s.lines.join('\n'));
+    assert.equal(runs, 1, 'checked here');
+    assert.match(result.description, /^unit: exit 9 failed · vs main@[0-9a-f]{7}$/, 'the verdict is this machine\'s');
+    assert.ok(says(s, /back in line on this machine/));
+  });
+}
+
+test('ship check does not take a land pre-check\'s remote red from the results it waited for: it checks here', { timeout: 60_000 }, async () => {
+  const s = await setup();
+  const headSha = (await git(['rev-parse', 'feat'], s.work)).trim();
+  const mainSha = (await git(['--git-dir', s.origin, 'rev-parse', 'refs/heads/main'], s.work)).trim();
+  await mkdir(join(s.deps.tmpRoot, 'checks'), { recursive: true, mode: 0o700 });
+  const holder = await acquire(join(s.deps.tmpRoot, 'checks', checkKey('t/r', headSha)), await ownerInfo({ repo: 't/r', pr: 7, land: true }));
+  const check = runCheck({ cwd: s.work, deps: s.deps });
+  await waitUntil(() => says(s, /already running — waiting for its result/), 'it waits for the other check');
+  await writeResult(s.deps, 't/r', headSha, { state: 'failure', description: `unit: npm test failed · vs main@${mainSha.slice(0, 7)} · on GitHub`, exitCode: 1, where: 'github' }, mainSha);
+  await holder();
+  assert.equal(await check, 0, s.lines.join('\n'));
+  assert.ok(!says(s, /from the run that just finished/));
 });
 
 test('a land check never overflows: second in line behind deploy work, it waits here and asks nobody', { timeout: 60_000 }, async () => {

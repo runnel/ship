@@ -166,7 +166,11 @@ checks' place in the heavy lane, and it may go to Cloudflare or GitHub under the
 line. A land that gets the slot at once runs no pre-check.
 
 - A red pre-check ends the land at once: it leaves the line without taking the slot and exits 1
-  (`✗ not landing PR #42: its check against main@… failed while it waited in line (…)`). One that
+  (`✗ not landing PR #42: its check against main@… failed while it waited in line (…)`). A red from
+  GitHub counts too when a step of a group failed there (not by running out of time): the line names
+  the step and the run, and the ledger has `pre.where` `github`. Any other remote end (a red on
+  Cloudflare, whose log ship cannot read; a run cancelled, timed out or unanswered) sends the
+  pre-check back to its place here, as for `ship check`, which never takes a remote red. One that
   was stopped by its pull request or hit a merge conflict exits 2. One that ended in an error
   (GitHub did not take a status, a ship error) says nothing about the code: the land keeps its
   place, and the slot runs its own full check as if no pre-check had run.
