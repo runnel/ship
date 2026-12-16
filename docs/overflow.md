@@ -162,8 +162,7 @@ GitHub App `cloudflare-workers-and-pages`, named `checkName`, completed with `su
 run, another name, another commit, `neutral` or one that is still going: none of them counts, and a
 completed run of the build that is not a success on that commit makes it red even beside a success. Only a
 completed run is read: while the build is queued or running there may be no check run or one that is
-`in_progress`, and ship keeps waiting, up to `timeoutMin` (a build is stopped by Cloudflare after 20
-minutes; the rest is for the queue). A build that has not started has no check run, and it may never start:
+`in_progress`, and ship keeps waiting, up to `timeoutMin`, counted from the push. A build that has not started has no check run, and it may never start:
 Workers Builds skips a build still waiting for a machine when a newer commit reaches the branch, and a
 skipped build leaves no check run at all. So a build with no check run after `startMin` is given up on,
 whatever `timeoutMin` says. If it starts after all it runs on, and its result is ignored; its place stays
@@ -177,9 +176,11 @@ pull request that moves on end the wait, but the build cannot be cancelled witho
 which ship does not have: it runs on and its result is ignored. `ship queue` lists the running ones as
 `on Cloudflare:` with a link to the commit. `ship merge` reads the status like any other.
 
-**What fits.** Cloudflare stops a build after 20 minutes, on 4 vCPU (Workers Paid). A check whose groups
-take longer than that there, clone and install included, never comes back green: measure one with
-`ship check --cloudflare` before turning it on, and leave a group that does not fit out of `groups`.
+**What fits.** A build runs on 4 vCPU (Workers Paid), often several times slower than a developer's machine.
+Cloudflare documents a 20-minute build limit, but builds that took longer have been seen to finish green, and a
+result that comes after `timeoutMin` is ignored. Measure the check with `ship check --cloudflare` before turning it
+on, set `timeoutMin` above the longest run you saw, and leave a group that does not come back green there out of
+`groups`.
 
 **What it costs and exposes.** The code of every pull request that goes is copied to the runner repository
 and to Cloudflare's machines. The GitHub token the clone has can read the runner repository and cannot write
