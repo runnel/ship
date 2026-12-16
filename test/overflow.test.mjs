@@ -46,6 +46,19 @@ test('minutesUsed adds up Actions minutes, weighs dearer runners, and counts an 
   assert.equal(minutesUsed({ usageItems: [actionsRow(10), actionsRow(5), { product: 'actions', unitType: 'GigabyteHours', sku: 'Actions storage', quantity: 99 }, { product: 'copilot', unitType: 'Minutes', quantity: 99 }] }), 15);
   assert.equal(minutesUsed({ usageItems: [actionsRow(1, 'Actions Windows'), actionsRow(1, 'Actions macOS')] }), 12);
   assert.equal(minutesUsed({ usageItems: [actionsRow(1, 'Actions Linux 4-core')] }), 10);
+  assert.equal(minutesUsed({ usageItems: [actionsRow(1, 'Actions macOS 3-core'), actionsRow(1, 'Actions Windows 8-core')] }), 12, 'a kind is known by how its name begins');
+});
+
+test('minutesUsed weighs a row by its price against the standard Linux runner\'s, when the report gives both', () => {
+  const priced = (quantity, sku, pricePerUnit) => ({ ...actionsRow(quantity, sku), pricePerUnit });
+  // A month as the report gives it: what the plan's money covers, in Linux minutes, is gross / 0.006.
+  const month = [priced(945, 'Actions Linux', 0.006), priced(25, 'Actions Windows', 0.01), priced(50, 'Actions macOS 3-core', 0.062)];
+  assert.equal(Math.round(minutesUsed({ usageItems: month })), Math.round((945 * 0.006 + 25 * 0.01 + 50 * 0.062) / 0.006));
+  assert.equal(minutesUsed({ usageItems: [priced(10, 'Actions Linux', 0.006), priced(3, 'Actions Linux 4-core', 0.012)] }), 16, 'a dearer Linux runner too');
+  // Without the Linux price to weigh against, or a row without a price, the name decides.
+  assert.equal(minutesUsed({ usageItems: [priced(1, 'Actions macOS 3-core', 0.062)] }), 10);
+  assert.equal(minutesUsed({ usageItems: [priced(1, 'Actions Linux', 0.006), actionsRow(1, 'Actions macOS 3-core')] }), 11);
+  assert.equal(minutesUsed({ usageItems: [priced(1, 'Actions Linux', 0), priced(1, 'Actions Windows', 0.01)] }), 3, 'a price of nothing is no price');
 });
 
 test('minutesUsed refuses a report that does not say, rather than reading it as nothing used', () => {
@@ -575,10 +588,15 @@ const GOOD = { repo: 'acme/app-runner', branch: 'run', checkName: 'Workers Build
 
 test('overflow.cloudflare config: defaults, and what is required', () => {
   assert.deepEqual(validateConfig(withCloudflare(GOOD)).overflow.cloudflare, {
-    repo: 'acme/app-runner', branch: 'run', checkName: 'Workers Builds: app-runner', minAhead: 2, maxRunning: 2, timeoutMin: 25, groups: null, setup: null, env: {},
+    repo: 'acme/app-runner', places: [{ branch: 'run', checkName: 'Workers Builds: app-runner' }], minAhead: 2, maxRunning: 1, timeoutMin: 25, startMin: 10, groups: null, setup: null, env: {},
   });
-  const full = { ...GOOD, minAhead: 3, maxRunning: 4, timeoutMin: 30, groups: ['unit', 'db'], setup: 'scripts/remote-setup.sh', env: { unit: { SOME_VAR: '{root}/scripts/x.cjs' } } };
-  assert.deepEqual(validateConfig(withCloudflare(full)).overflow.cloudflare, full);
+  const rest = { minAhead: 3, timeoutMin: 30, startMin: 8, groups: ['unit', 'db'], setup: 'scripts/remote-setup.sh', env: { unit: { SOME_VAR: '{root}/scripts/x.cjs' } } };
+  const places = [0, 1, 2].map((i) => ({ branch: `run-${i}`, checkName: `Workers Builds: app-runner-${i}` }));
+  assert.deepEqual(validateConfig(withCloudflare({ repo: GOOD.repo, places, maxRunning: 2, ...rest })).overflow.cloudflare, { repo: GOOD.repo, places, maxRunning: 2, ...rest });
+  assert.equal(validateConfig(withCloudflare({ repo: GOOD.repo, places })).overflow.cloudflare.maxRunning, 3, 'by default, every place');
+  // A branch builds one commit at a time: an older config's larger number is read as all the places there are.
+  assert.equal(validateConfig(withCloudflare({ ...GOOD, maxRunning: 4 })).overflow.cloudflare.maxRunning, 1);
+  assert.equal(validateConfig(withCloudflare({ repo: GOOD.repo, places, maxRunning: 9 })).overflow.cloudflare.maxRunning, 3);
   assert.equal(validateConfig(withCloudflare(undefined)).overflow.cloudflare, null);
   assert.equal(validateConfig(withCloudflare(null)).overflow.cloudflare, null);
 });
@@ -594,7 +612,13 @@ test('overflow.cloudflare config: what is refused', () => {
     { ...GOOD, groups: 'unit' }, { ...GOOD, groups: ['nope'] },
     { ...GOOD, setup: '/etc/x' }, { ...GOOD, setup: '../x.sh' }, { ...GOOD, setup: 3 },
     { ...GOOD, env: [] }, { ...GOOD, env: { nope: { A: 'b' } } }, { ...GOOD, env: { unit: 'A=b' } }, { ...GOOD, env: { unit: { A: 1 } } }, { ...GOOD, env: { unit: { 'A-B': 'x' } } },
-    { ...GOOD, nope: 1 },
+    { ...GOOD, nope: 1 }, { ...GOOD, startMin: 0 }, { ...GOOD, startMin: 'x' },
+    // places: one per Worker, each its own branch and check run, and not beside a branch of its own
+    { ...GOOD, places: [{ branch: 'run-1', checkName: 'Workers Builds: w1' }] }, { repo: GOOD.repo, places: [] }, { repo: GOOD.repo, places: {} },
+    { repo: GOOD.repo, places: ['run'] }, { repo: GOOD.repo, places: [{ branch: 'run' }] }, { repo: GOOD.repo, places: [{ branch: 'a..b', checkName: 'w' }] },
+    { repo: GOOD.repo, places: [{ branch: 'run', checkName: 'w', nope: 1 }] },
+    { repo: GOOD.repo, places: [{ branch: 'run', checkName: 'w1' }, { branch: 'run', checkName: 'w2' }] },
+    { repo: GOOD.repo, places: [{ branch: 'run-1', checkName: 'w' }, { branch: 'run-2', checkName: 'w' }] },
   ]) assert.throws(() => validateConfig(withCloudflare(bad)), ConfigError, JSON.stringify(bad));
 });
 

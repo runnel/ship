@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { runCheck as realRunCheck, checkOnce } from '../lib/check.mjs';
 import { ownerInfo, tryLock } from '../lib/lock.mjs';
 import { firstGate } from '../lib/overflow.mjs';
-import { BUILD_APP, buildVerdict, cloudflareGate, overlayFiles } from '../lib/overflow-cloudflare.mjs';
+import { BUILD_APP, buildVerdict, cloudflareGate, overlayFiles, placeLock } from '../lib/overflow-cloudflare.mjs';
 import { checkRuns } from '../lib/github.mjs';
 import { fakeGh, git, killQuietly, longLine, prepareCheck, setupCheck, spawnCheckLeader, stopBackground, tempDir, tracked, waitUntil } from './helpers.mjs';
 
@@ -50,11 +50,19 @@ const inRunner = (s, path, ref = 'refs/heads/run') => git(['--git-dir', s.runner
 const treeOf = async (s, ref) => (await git(['--git-dir', s.runner, 'ls-tree', '-r', ref])).split('\n').filter((l) => l && !l.includes('\t.ship-run/')).join('\n');
 const ledgerExists = (s) => stat(join(s.deps.overflowRoot, 'runs.jsonl')).then(() => true, () => false);
 // Held by this live process, a place that was not given back cannot be taken.
-const assertPlaceFree = async (s, kind = 'cloudflare', n = 0) => {
-  const free = await tryLock(join(s.deps.tmpRoot, 'lanes', `${kind}-${n}`), await ownerInfo());
+// The lock of the one place of CLOUDFLARE, and of place n of placed(...) below.
+const CF = placeLock(CLOUDFLARE.repo, CLOUDFLARE.branch);
+const cfPlace = (n) => placeLock(CLOUDFLARE.repo, `run-${n}`);
+const assertPlaceFree = async (s, name = CF) => {
+  const free = await tryLock(join(s.deps.tmpRoot, 'lanes', name), await ownerInfo());
   assert.ok(free, 'the place is free again');
   await free();
 };
+// The Cloudflare part of a config as ship reads it, with `n` places (one branch and Worker each).
+const placed = (n, extra = {}) => ({
+  ...CLOUDFLARE, startMin: 10, groups: null, setup: null, env: {}, ...extra, maxRunning: n,
+  places: Array.from({ length: n }, (_, i) => ({ branch: n === 1 ? CLOUDFLARE.branch : `run-${i}`, checkName: n === 1 ? CLOUDFLARE.checkName : `Workers Builds: app-runner-${i}` })),
+});
 const noRedStatus = (st) => assert.equal(st.filter((x) => x.state === 'failure' || x.state === 'error').length, 0, 'an infrastructure failure must not read as red');
 
 // --- when a check goes ---------------------------------------------------------------------------
@@ -84,7 +92,7 @@ test('a long line: Cloudflare takes the check first, ship posts the green, nothi
 test('Cloudflare is full: GitHub takes the check, and says why Cloudflare did not', { timeout: 60_000 }, async () => {
   const s = await setup({ overflow: { minAhead: 1 } });
   const line = await longLine(s);
-  const taken = await tryLock(join(s.deps.tmpRoot, 'lanes', 'cloudflare-0'), await ownerInfo({ repo: 'o/x', pr: 3 }));
+  const taken = await tryLock(join(s.deps.tmpRoot, 'lanes', CF), await ownerInfo({ repo: 'o/x', pr: 3 }));
   try {
     assert.equal(await runCheck({ cwd: s.work, deps: s.deps }), 0);
   } finally {
@@ -135,7 +143,7 @@ test('--cloudflare goes without a line, and a full Cloudflare still holds it bac
   assert.equal(await runCheck({ cwd: go.work, cloudflare: true, deps: go.deps }), 0);
   assert.equal((await pushes(go)).length, 1);
   const full = await setup({ cloudflare: { minAhead: 5 } });
-  const taken = await tryLock(join(full.deps.tmpRoot, 'lanes', 'cloudflare-0'), await ownerInfo({ repo: 'o/x', pr: 3 }));
+  const taken = await tryLock(join(full.deps.tmpRoot, 'lanes', CF), await ownerInfo({ repo: 'o/x', pr: 3 }));
   assert.equal(await runCheck({ cwd: full.work, cloudflare: true, deps: full.deps }), 0);
   await taken();
   assert.equal((await pushes(full)).length, 0);
@@ -287,13 +295,13 @@ test('overlayFiles: only the groups that run get variables; no setup, no setup.s
 // pushed, is green. Everything else sends the check back to its old place in line, with no red verdict.
 const backHere = (name, builds, { why, cloudflare = {}, blindMs, queueMs } = {}) =>
   test(`${name}: the check goes back in line and this machine gives the verdict`, { timeout: 60_000 }, async () => {
-    const s = await setup({ overflow: { minAhead: 1 }, cloudflare, builds }); // GitHub would take it, if it were asked
+    const s = await setup({ cloudflare, builds }); // GitHub's own rules keep it here (minAhead 99)
     const line = await longLine(s);
     const check = runCheck({ cwd: s.work, deps: { ...s.deps, ...(blindMs ? { cloudflareBlindMs: blindMs } : {}), ...(queueMs ? { cloudflareQueueMs: queueMs } : {}) } });
     await waitUntil(() => says(s, /back in line on this machine/), 'it comes back');
     await new Promise((r) => setTimeout(r, 200)); // the line is still long: it must not go a second time, to either
     assert.equal((await pushes(s)).length, 1, 'one try per check');
-    assert.equal((await dispatches(s)).length, 0, 'and not to GitHub after Cloudflare');
+    assert.equal((await dispatches(s)).length, 0, 'GitHub\'s own rules keep it here');
     await assertPlaceFree(s);
     await line.free();
     assert.equal(await check, 0);
@@ -325,7 +333,54 @@ backHere('a genuine neutral beside a genuine green', { runs: [[{ conclusion: 'ne
 backHere('the build never starts, as a skipped one does not', { runs: [[]] }, { why: /had not started after/, queueMs: 30 });
 backHere('another app\'s check run does not count as the build having started', { runs: [[{ app: { slug: 'github-actions' }, status: 'in_progress', conclusion: null }]] }, { why: /had not started after/, queueMs: 30 });
 backHere('a check run of another name does not count as the build having started', { runs: [[{ name: 'Workers Builds: other-worker', status: 'in_progress', conclusion: null }]] }, { why: /had not started after/, queueMs: 30 });
+backHere('the build never starts within the config\'s startMin', { runs: [[]] }, { why: /had not started after 0 min/, cloudflare: { startMin: 0.0005 } });
 backHere('GitHub stops answering', { readFails: 1e6 }, { why: /GitHub has not answered/, blindMs: 30 });
+
+// Anything but green from Cloudflare may be Cloudflare's own failure: GitHub, not tried yet, may still take the
+// check on its own rules. Each remote once, one at a time.
+test('Cloudflare does not say green: GitHub takes the check next, and gives the verdict', { timeout: 60_000 }, async () => {
+  const s = await setup({ steps: ['exit 9'], overflow: { minAhead: 1 }, builds: { runs: [[{ conclusion: 'failure' }]] } });
+  const line = await longLine(s);
+  try {
+    assert.equal(await runCheck({ cwd: s.work, deps: s.deps }), 0);
+  } finally {
+    await line.free();
+  }
+  assert.equal((await pushes(s)).length, 1);
+  assert.equal((await dispatches(s)).length, 1);
+  assert.ok(says(s, /the Cloudflare build was red: \S+ — back in line on this machine, which gives the verdict unless GitHub takes the check$/), s.lines.join('\n'));
+  const st = await s.statuses();
+  noRedStatus(st);
+  assert.match(st.at(-1).description, /on GitHub$/);
+  await assertPlaceFree(s);
+  await assertPlaceFree(s, 'github-0');
+});
+
+test('neither remote says green: each is tried once, and this machine gives the verdict', { timeout: 60_000 }, async () => {
+  const s = await setup({ overflow: { minAhead: 1 }, builds: { runs: [[{ conclusion: 'failure' }]] }, github: { usage: LOTS_LEFT, runs: [{ status: 'completed', conclusion: 'cancelled' }] } });
+  const line = await longLine(s);
+  const check = runCheck({ cwd: s.work, deps: s.deps });
+  await waitUntil(() => s.lines.filter((l) => /back in line on this machine/.test(l)).length === 2, 'it comes back from both');
+  await new Promise((r) => setTimeout(r, 200)); // the line is still long: it must not go a third time
+  assert.equal((await pushes(s)).length, 1);
+  assert.equal((await dispatches(s)).length, 1);
+  assert.ok(says(s, /ended as cancelled.* — back in line on this machine, which gives the verdict$/), s.lines.join('\n'));
+  await line.free();
+  assert.equal(await check, 0);
+  assert.doesNotMatch((await s.statuses()).at(-1).description, /on (Cloudflare|GitHub)/);
+});
+
+test('--cloudflare that does not come back green may still go to GitHub, by GitHub\'s rules', { timeout: 60_000 }, async () => {
+  const s = await setup({ steps: ['exit 9'], overflow: { minAhead: 1 }, builds: { runs: [[{ conclusion: 'failure' }]] } });
+  const line = await longLine(s);
+  try {
+    assert.equal(await runCheck({ cwd: s.work, cloudflare: true, deps: s.deps }), 0);
+  } finally {
+    await line.free();
+  }
+  assert.equal((await dispatches(s)).length, 1);
+  assert.match((await s.statuses()).at(-1).description, /on GitHub$/);
+});
 
 test('a genuine green is green whatever else is on the commit', { timeout: 60_000 }, async () => {
   const s = await setup({ steps: ['exit 9'], builds: { runs: [[{ app: { slug: 'github-actions' }, conclusion: 'failure' }, { name: 'Workers Builds: other-worker', conclusion: 'failure' }, { head_sha: 'f'.repeat(40), conclusion: 'failure' }, {}]] } });
@@ -380,7 +435,7 @@ test('buildVerdict: exactly the app, the name and the commit; completed and succ
 });
 
 test('a push the runner repository refuses: the check goes back in line', { timeout: 60_000 }, async () => {
-  const s = await setup({ overflow: { minAhead: 1 } });
+  const s = await setup();
   await mkdir(join(s.runner, 'hooks'), { recursive: true });
   await writeFile(join(s.runner, 'hooks', 'pre-receive'), '#!/bin/sh\necho "branch is protected" >&2\nexit 1\n');
   await chmod(join(s.runner, 'hooks', 'pre-receive'), 0o755);
@@ -391,7 +446,7 @@ test('a push the runner repository refuses: the check goes back in line', { time
   assert.equal(await check, 0);
   assert.ok(says(s, /the Cloudflare run could not be started \(.*\)/), s.lines.join('\n'));
   assert.equal((await pushes(s)).length, 0);
-  assert.equal((await dispatches(s)).length, 0, 'GitHub is not tried after Cloudflare');
+  assert.equal((await dispatches(s)).length, 0, 'GitHub\'s own rules keep it here');
   noRedStatus(await s.statuses());
   await assertPlaceFree(s);
 });
@@ -419,7 +474,7 @@ test('Ctrl-C while on Cloudflare says error and frees the place; there is no run
     await run.exited;
     assert.equal((await s.statuses()).at(-1).state, 'error');
     assert.equal((await cancels(s)).length, 0, 'the build cannot be cancelled from here, and nothing else is');
-    await assert.rejects(stat(join(s.deps.tmpRoot, 'lanes', 'cloudflare-0')), { code: 'ENOENT' }, 'given back, not left for the next to take over');
+    await assert.rejects(stat(join(s.deps.tmpRoot, 'lanes', CF)), { code: 'ENOENT' }, 'given back, not left for the next to take over');
   } finally {
     run.kill();
     killQuietly(run.child.pid);
@@ -443,14 +498,14 @@ test('a pull request that moves on while its check is on Cloudflare: the wait en
 test('Cloudflare has places of its own: GitHub\'s are not used, and each is held until given back', async () => {
   const s = await setup();
   await mkdir(s.deps.tmpRoot, { recursive: true, mode: 0o700 });
-  const cloudflare = { ...CLOUDFLARE, maxRunning: 2 };
+  const cloudflare = placed(2);
   const lines = [];
   const d = { ...s.deps, out: (l) => lines.push(l) };
   const gates = [1, 2, 3].map((pr) => cloudflareGate({ d, owner: { repo: 't/r', pr, sha: 'abc1234' }, cloudflare }));
   const won = [];
   for (const g of gates) won.push(await g.claim());
   assert.deepEqual(won, [true, true, false]);
-  assert.deepEqual(gates.map((g) => g.place?.dir.split('/').at(-1) ?? null), ['cloudflare-0', 'cloudflare-1', null]);
+  assert.deepEqual(gates.map((g) => g.place?.dir.split('/').at(-1) ?? null), [cfPlace(0), cfPlace(1), null]);
   assert.ok(lines.some((l) => /^· Cloudflare: 2 run\(s\) going already$/.test(l)));
   const free = await tryLock(join(s.deps.tmpRoot, 'lanes', 'github-0'), await ownerInfo());
   assert.ok(free, 'GitHub\'s place was not touched');
@@ -462,10 +517,85 @@ test('Cloudflare has places of its own: GitHub\'s are not used, and each is held
   assert.equal(await ledgerExists(s), false);
 });
 
+// A Worker builds one commit of its branch at a time: a build a check gave up on runs on, and a commit pushed
+// behind it would wait. Such a place is not free.
+const gateFor = async (s, cloudflare, pr = 1) => {
+  await mkdir(s.deps.tmpRoot, { recursive: true, mode: 0o700 });
+  const lines = [];
+  const gate = cloudflareGate({ d: { ...s.deps, out: (l) => lines.push(l) }, owner: { repo: 't/r', pr, sha: 'abc1234' }, cloudflare });
+  return { gate, lines };
+};
+
+test('a place whose Worker is still building an earlier commit is passed over; with none left the check waits', async () => {
+  const s = await setup({ builds: { tip: { 'run-0': [{ name: 'Workers Builds: app-runner-0' }] } } });
+  const first = await gateFor(s, placed(2));
+  assert.equal(await first.gate.claim(), true);
+  assert.equal(first.gate.place.branch, 'run-1');
+  assert.equal(first.gate.place.checkName, 'Workers Builds: app-runner-1');
+  assert.equal(first.gate.place.dir.split('/').at(-1), cfPlace(1));
+  assert.ok(first.lines.includes('▸ running on Cloudflare Workers Builds instead (run-1)'), first.lines.join('\n'));
+  await assertPlaceFree(s, cfPlace(0)); // looked at and given back
+  const second = await gateFor(s, placed(2), 2);
+  assert.equal(await second.gate.claim(), false);
+  assert.deepEqual(second.lines, ['· Cloudflare: 1 run(s) going, 1 place(s) still building a commit no check waits for']);
+  await first.gate.release();
+});
+
+test('what does not hold a place: a build that is over, another app\'s or name\'s, one going for longer than a build can, no branch yet', async () => {
+  const old = new Date(Date.now() - 31 * 60_000).toISOString();
+  for (const [what, tip] of [
+    ['over', [{ status: 'completed', conclusion: 'failure' }]], ['another app', [{ app: { slug: 'github-actions' } }]],
+    ['another name', [{ name: 'Workers Builds: other-worker' }]], ['lost its end', [{ started_at: old }]],
+  ]) {
+    const s = await setup({ builds: { tip } });
+    const { gate } = await gateFor(s, placed(1));
+    assert.equal(await gate.claim(), true, what);
+    await gate.release();
+  }
+  assert.equal(placeLock('acme/app-runner', 'run/x'), 'cloudflare-acme_app-runner_run_x');
+  assert.notEqual(placeLock('acme/one', 'run'), placeLock('acme/two', 'run'), 'two runners never share a place');
+  const fresh = await setup({ builds: { noBranch: true } });
+  const { gate } = await gateFor(fresh, placed(1));
+  assert.equal(await gate.claim(), true, 'a branch that does not exist has built nothing');
+  await gate.release();
+  const empty = await setup({ builds: { emptyRepo: true } });
+  const none = await gateFor(empty, placed(1));
+  assert.equal(await none.gate.claim(), true, 'nor has a repository with no commit');
+  await none.gate.release();
+});
+
+test('a runner whose builds cannot be read: the place is not taken, and the check says why', async () => {
+  const s = await setup({ builds: { tipFails: true } });
+  const { gate, lines } = await gateFor(s, placed(1));
+  assert.equal(await gate.claim(), false);
+  assert.match(lines.join('\n'), /^· Cloudflare: the runner's builds could not be read \(HTTP 502: Bad Gateway\)$/);
+  await assertPlaceFree(s);
+});
+
+test('the one place still building: the check does not push behind it, and waits its turn here', { timeout: 60_000 }, async () => {
+  const s = await setup({ builds: { tip: [{}] } });
+  const line = await longLine(s);
+  const check = runCheck({ cwd: s.work, deps: s.deps });
+  await waitUntil(() => says(s, /still building a commit no check waits for/), 'it looks');
+  await line.free();
+  assert.equal(await check, 0);
+  assert.equal((await pushes(s)).length, 0);
+  assert.doesNotMatch((await s.statuses()).at(-1).description, /on Cloudflare/);
+});
+
+test('each place pushes to its own branch and reads its own Worker\'s check run', { timeout: 60_000 }, async () => {
+  const places = [{ branch: 'run-0', checkName: 'Workers Builds: app-runner-0' }, { branch: 'run-1', checkName: 'Workers Builds: app-runner-1' }];
+  const s = await setup({ steps: ['exit 9'], cloudflare: { branch: undefined, checkName: undefined, places, maxRunning: undefined }, builds: { name: 'Workers Builds: app-runner-1', tip: { 'run-0': [{ name: 'Workers Builds: app-runner-0' }] } } });
+  assert.equal(await runCheck({ cwd: s.work, cloudflare: true, deps: s.deps }), 0);
+  assert.match((await s.statuses()).at(-1).description, /on Cloudflare$/);
+  assert.ok((await git(['--git-dir', s.runner, 'rev-parse', 'refs/heads/run-1'])).trim());
+  await assert.rejects(git(['--git-dir', s.runner, 'rev-parse', '--verify', 'refs/heads/run-0']));
+});
+
 test('cloudflareGate.ask: only a line of minAhead or more, and only once in a while', async () => {
   const s = await setup();
   await mkdir(s.deps.tmpRoot, { recursive: true, mode: 0o700 });
-  const gate = cloudflareGate({ d: { ...s.deps, overflowAskMs: 60_000, out: () => {} }, owner: { repo: 't/r', pr: 1, sha: 'abc1234' }, cloudflare: { ...CLOUDFLARE, minAhead: 2 } });
+  const gate = cloudflareGate({ d: { ...s.deps, overflowAskMs: 60_000, out: () => {} }, owner: { repo: 't/r', pr: 1, sha: 'abc1234' }, cloudflare: { ...placed(1), minAhead: 2 } });
   assert.equal(await gate.ask(undefined), false, 'no line');
   assert.equal(await gate.ask({ ahead: [{}] }), false, 'one ahead is not two');
   assert.equal(await gate.ask({ ahead: [{}, {}] }), true);
@@ -485,12 +615,35 @@ test('firstGate: the first remote that takes the check is the one, a named claim
   assert.equal(await both.claim('Cloudflare'), false);
   assert.equal(await both.claim('Nowhere'), false);
   assert.deepEqual(log, ['claim Cloudflare'], 'only the named one is asked');
-  assert.equal(await both.claim(), true);
+  assert.equal(await both.claim(), false, 'GitHub has been tried, and Cloudflare does not take it');
+  assert.deepEqual(log.slice(-1), ['claim Cloudflare']);
   await both.release();
   assert.deepEqual(log.slice(-2), ['release Cloudflare', 'release GitHub']);
   const first = firstGate([gate('Cloudflare', true, []), gate('GitHub', true, [])]);
   assert.equal(await first.ask({ ahead: [] }), true);
   assert.equal(first.chosen.name, 'Cloudflare', 'in the order given');
+  assert.deepEqual(first.left, ['GitHub']);
+});
+
+test('firstGate: a remote that gave no verdict is given back and not asked again; the others still are', async () => {
+  const log = [];
+  const gate = (name) => ({ name, gate: { claim: async () => { log.push(`claim ${name}`); return true; }, ask: async () => { log.push(`ask ${name}`); return true; }, release: async () => { log.push(`release ${name}`); } } });
+  const both = firstGate([gate('Cloudflare'), gate('GitHub')]);
+  assert.equal(await both.ask({ ahead: [] }), true);
+  assert.equal(both.chosen.name, 'Cloudflare');
+  await both.back();
+  assert.equal(both.chosen, null);
+  assert.deepEqual(log, ['ask Cloudflare', 'release Cloudflare'], 'only what the chosen one holds');
+  log.length = 0;
+  assert.equal(await both.claim('Cloudflare'), false, 'tried once');
+  assert.equal(await both.ask({ ahead: [] }), true);
+  assert.equal(both.chosen.name, 'GitHub');
+  assert.deepEqual(log, ['ask GitHub']);
+  await both.back();
+  assert.deepEqual(both.left, []);
+  assert.equal(await both.ask({ ahead: [] }), false);
+  assert.equal(await both.claim(), false);
+  await both.back(); // nothing chosen: nothing to give back
 });
 
 test('checkRuns lists the check runs of a commit and refuses an answer that is not a list', async () => {
