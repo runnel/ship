@@ -28,14 +28,18 @@ overflow: {
 says so. It goes when `minAhead` waiters are ahead of it and a place is free. The line is looked at
 when the check arrives and once a minute while it waits, so a place that comes free does not stay
 empty. `ship check --github` goes without looking at the line, to measure a run; every other rule
-holds. A check goes at most once. A `ship land` check goes only while the land waits in line
+holds. A check goes to GitHub at most once. A `ship land` check goes only while the land waits in line
 (its [pre-check](checks-and-merge.md#land)); the check a land runs once it holds the slot never
 goes.
 
 **The reserve.** The minutes are shared with everything else the account runs on Actions, and if they
 run out, that stops too. So a run starts only if
 `includedMinutes - used - runMinutes x (recent runs + this one) >= reserveFloor + reservePerDay x days left`.
-`used` comes from the account's usage report for the current UTC month. Recent runs are those decided
+`used` comes from the account's usage report for the current UTC month, in minutes of the standard Linux
+runner: what a plan includes is an amount of money that each kind of runner spends at its own price, so a
+row is weighed by its price over that runner's (a macOS minute at $0.062 counts as 10.3 Linux minutes at
+$0.006). A report without the prices is weighed by the kind of runner a row's name begins with (Windows 2,
+macOS 10), and a kind that is not known counts 10. Recent runs are those decided
 on this machine in the last 24 hours, counted again on top of the report because it may not show them
 yet (`~/.ship/overflow/runs.jsonl`). Two checks at once take turns at this, so they cannot both spend
 the last room. If the report cannot be read or has no Actions row, or that
@@ -52,8 +56,8 @@ more for your groups (a database, say).
 main, ends in success, ship posts `local-ci` with `· on GitHub` in the description and a link to the
 run. Anything else (a red run, a cancelled one, one that is not started after 5 minutes or has no result
 after `timeoutMin`, GitHub not answering, a failed start) sends the check back to its old place in
-line, with a `! … back in line on this machine` line, and this machine gives the verdict. A red on
-GitHub may be GitHub's, so it never reads as a red check, with one exception: a land's
+line, with a `! … back in line on this machine` line, and this machine gives the verdict (or Cloudflare, when it
+was full when the check went and takes it now). A red on GitHub may be GitHub's, so it never reads as a red check, with one exception: a land's
 [pre-check](checks-and-merge.md#land) takes a run that was red at a step of one of its groups (ship's own
 `✗ <group>: <command>` line in the job's log) as its verdict. It posts `local-ci` failure as
 `<group>: <command> failed · vs main@… · on GitHub`, linked to the run, and the land ends with exit 1. A
@@ -77,11 +81,15 @@ pushes with `git` and reads with `gh`.
 overflow: {
   // ...the GitHub keys above, which stay required
   cloudflare: {
-    repo: 'acme/app-runner',                  // a private runner repository, not this one; its branch is force-pushed
-    branch: 'run',
-    checkName: 'Workers Builds: app-runner',  // the check run the build leaves: Workers Builds: <worker name>
+    repo: 'acme/app-runner',                  // a private runner repository, not this one; its branches are force-pushed
+    places: [                                 // one per Worker: a Worker builds one commit of its branch at a time
+      { branch: 'run-0', checkName: 'Workers Builds: app-runner-0' },  // the check run its build leaves: Workers Builds: <worker name>
+      { branch: 'run-1', checkName: 'Workers Builds: app-runner-1' },
+    ],
+    // or, for one place: branch: 'run', checkName: 'Workers Builds: app-runner',
     minAhead: 2,                              // waiters ahead of a check before it goes (default 2)
-    maxRunning: 4,                            // builds at once, on this machine (default 2)
+    maxRunning: 2,                            // builds at once, on this machine (default and most: one per place)
+    startMin: 10,                             // a build with no check run after this long is given up (default 10)
     timeoutMin: 25,                           // ship gives a build up after this long (default 25)
     groups: ['app', 'migrations'],            // only checks made of these groups go (default: any)
     setup: 'scripts/remote-setup.sh',         // optional: main's copy of this file runs first, for what the groups need
@@ -93,13 +101,16 @@ overflow: {
 **Setting it up.**
 
 1. Create a private repository for the runner (`acme/app-runner`) and turn Actions off in it.
-2. Create a Worker in Cloudflare and connect it to that repository: production branch `run`, build command
+2. Create a Worker in Cloudflare for each place and connect it to that repository: production branch the
+   place's branch (`run-0`), build command
    `bash .ship-run/run.sh`, deploy command `true`, build variables `SKIP_DEPENDENCY_INSTALL=1` and
    `NODE_VERSION=24` (the image installs the Node that variable names; ship needs 24 or newer, and the
    build refuses an older one; a `setup` script may bring its own instead). The Worker never serves
-   anything. The check run is named `Workers Builds: <worker name>`.
+   anything. The check run is named `Workers Builds: <worker name>`. One Worker builds one commit at a time
+   and skips a build still waiting when a newer commit reaches its branch, so builds at once need Workers
+   of their own; the account runs 6 at once on Workers Paid, 1 on the free plan.
 3. Give the Cloudflare GitHub App that one repository only.
-4. **Narrow the build token by hand.** The build step can read `CLOUDFLARE_API_TOKEN`, and so can the code
+4. **Narrow the build token by hand**, for each Worker. The build step can read `CLOUDFLARE_API_TOKEN`, and so can the code
    under check. Replace the token Cloudflare makes with one that has Account Settings, Workers Scripts,
    Memberships and User Details, all read: that is accepted. Three of them without Workers Scripts is
    refused when the connection is set up, with a misleading "user who has left your organization".
@@ -108,14 +119,19 @@ overflow: {
 
 **When a check goes.** Only a check in the heavy lane, never a deploy, and only when main's own config says
 so. Cloudflare is tried first: a check goes when `minAhead` waiters are ahead of it, `groups` takes every
-group of the check, and a place is free. The places are its own (`cloudflare-0` ...: `maxRunning` of them),
-so they never take GitHub's. Otherwise the GitHub rules apply exactly as before, with its reserve untouched.
-The line is looked at when the check arrives and once a minute while it waits. `ship check --cloudflare`
-goes without looking at the line (`--github` and `--cloudflare` together are refused); every other rule
-holds. A check goes at most once, to one of the two: after anything but green from either it is back in
-line here. There is no counter or budget for Cloudflare: ship cannot read its usage.
+group of the check, and a place is free. The places are its own (`cloudflare-0` ...: `maxRunning` of them,
+the first on the first place's branch), so they never take GitHub's. A place is not free while another
+check holds it, nor while its Worker is still building an earlier commit (a check run of the place's name
+on the branch's tip that is not over, and started less than 30 minutes ago): a build a check gave up on runs
+on, and a commit pushed behind it would wait for it. Otherwise the GitHub rules apply exactly as before,
+with its reserve untouched. The line is looked at when the check arrives and once a minute while it waits.
+`ship check --cloudflare` goes without looking at the line (`--github` and `--cloudflare` together are
+refused); every other rule holds. A check goes to one remote at a time and to each at most once: after
+anything but green from Cloudflare it is back in line here, where GitHub may still take it on its own rules
+(the line, the places and the reserve), and after anything but green from both, this machine gives the
+verdict. There is no counter or budget for Cloudflare: ship cannot read its usage.
 
-**What runs.** ship makes a commit and force-pushes it to `branch`. Its tree is the merged tree ship has
+**What runs.** ship makes a commit and force-pushes it to the place's branch. Its tree is the merged tree ship has
 just made (the head merged with main), with a `.ship-run/` directory laid over it, written by this machine
 from main: `run.sh` (a constant that comes with ship), `config.mjs` (`ship.config.mjs` as it is on main),
 `groups`, `changed-files`, `ship-sha`, `env.json`, `nonce` (a random value nobody reads: checking the same
@@ -124,8 +140,8 @@ and `setup.sh` (the `setup` file as it is on main, when configured). Anything th
 `.ship-run/` is dropped, so a pull request cannot change what judges it. The parent of the commit is the
 branch's last tip, fetched first so that a push sends only what is new (the mirror keeps the last commit it
 pushed under `refs/ship/cloudflare/tip/<branch>`, so that git does not prune the chain and the next fetch
-does not bring it again); the repository's own history is never pushed. Two checks at once push two
-commits, and both are built, unless the older one is skipped (see the verdict below).
+does not bring it again); the repository's own history is never pushed. Two checks at once push to two
+branches, one each.
 
 Workers Builds clones that one commit and runs `bash .ship-run/run.sh`, from the checkout root. The script
 first checks that the checkout is the commit the build was started for (`WORKERS_CI_COMMIT_SHA`, which
@@ -148,17 +164,22 @@ completed run of the build that is not a success on that commit makes it red eve
 completed run is read: while the build is queued or running there may be no check run or one that is
 `in_progress`, and ship keeps waiting, up to `timeoutMin` (a build is stopped by Cloudflare after 20
 minutes; the rest is for the queue). A build that has not started has no check run, and it may never start:
-Workers Builds can skip a build still waiting for a machine when a newer commit reaches the branch, and a
-skipped build leaves no check run at all. So a build with no check run after 5 minutes is given up on, whatever
-`timeoutMin` says. If it starts after all it runs on, and its result is ignored. Green posts `local-ci` with `· on Cloudflare` in the description and a link to the check
+Workers Builds skips a build still waiting for a machine when a newer commit reaches the branch, and a
+skipped build leaves no check run at all. So a build with no check run after `startMin` is given up on,
+whatever `timeoutMin` says. If it starts after all it runs on, and its result is ignored; its place stays
+shut until it ends. Green posts `local-ci` with `· on Cloudflare` in the description and a link to the check
 run, from this machine, with your login. Anything else (a red build, a build not started or no result in time, a push that failed, `gh`
 not answering) sends the check back to its old place in line with a `! … back in line on this machine` line,
-and this machine gives the verdict: a red may be Cloudflare's, so it never reads as a red check, not even
-for a land's pre-check. ship cannot read the build's log, so it cannot tell a red step from a failure of the
+and GitHub may take it from there, or else this machine gives the verdict: a red may be Cloudflare's, so it
+never reads as a red check, not even for a land's pre-check. ship cannot read the build's log, so it cannot tell a red step from a failure of the
 build itself (a checkout that a later push overtook, a ship commit that cannot be fetched). Ctrl-C and a
 pull request that moves on end the wait, but the build cannot be cancelled without a Cloudflare credential,
 which ship does not have: it runs on and its result is ignored. `ship queue` lists the running ones as
 `on Cloudflare:` with a link to the commit. `ship merge` reads the status like any other.
+
+**What fits.** Cloudflare stops a build after 20 minutes, on 4 vCPU (Workers Paid). A check whose groups
+take longer than that there, clone and install included, never comes back green: measure one with
+`ship check --cloudflare` before turning it on, and leave a group that does not fit out of `groups`.
 
 **What it costs and exposes.** The code of every pull request that goes is copied to the runner repository
 and to Cloudflare's machines. The GitHub token the clone has can read the runner repository and cannot write

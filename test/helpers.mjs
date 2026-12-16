@@ -122,7 +122,7 @@ export async function makeOrigin(files) {
 // the billing report (undefined: gh fails); `dispatchFail` makes the dispatch fail; `runs` = [overrides…]
 // is what the Nth read of the run says on top of a run of the workflow that was dispatched, the last one
 // repeating; `runReadFails` makes the first reads fail.
-// cloudflare = { runs, readFails, name }: the check runs of a commit in the runner repository. `runs` =
+// cloudflare = { runs, readFails, name, tip, tipFails, noBranch }: the check runs of a commit in the runner repository. `runs` =
 // [[overrides…]…] is what the Nth read lists (the last one repeating): one check run per entry, each made
 // from a green run of the Workers Builds app named `name`, on the commit that was asked about, with the
 // overrides on top; `readFails` makes the first reads fail.
@@ -209,6 +209,20 @@ if (${JSON.stringify(liveStatuses)} && args[0] === 'api') {
 const asked = ${JSON.stringify(statuses)} !== null && args[0] === 'api' && /\\/commits\\/([0-9a-f]+)\\/statuses/.exec(args[1]);
 if (asked) { pause(); reply(${JSON.stringify(statuses)}[asked[1]] ?? []); }
 const cloudflare = ${JSON.stringify(cloudflare)};
+// A branch rather than a commit: the check runs of its tip, which a gate reads to see whether the place's
+// Worker is still building. \`tip\` lists them (default none), for every branch or as { <branch>: [...] }, as
+// builds of the right app and name still going;
+// \`tipFails\` makes the read fail, \`noBranch\` answers as GitHub does for a branch that does not exist.
+const tip = cloudflare && args[0] === 'api' && /\\/commits\\/([^/?]+)\\/check-runs/.exec(args[1]);
+if (tip && !/^[0-9a-f]{40}$/.test(tip[1])) {
+  if (cloudflare.tipFails) { process.stderr.write('HTTP 502: Bad Gateway\\n'); process.exit(1); }
+  if (cloudflare.noBranch) { process.stderr.write('HTTP 422: No commit found for SHA: ' + tip[1] + '\\n'); process.exit(1); }
+  const listed = Array.isArray(cloudflare.tip) ? cloudflare.tip : (cloudflare.tip ?? {})[tip[1]] ?? [];
+  reply({ total_count: listed.length, check_runs: listed.map((o) => ({
+    id: 76, name: cloudflare.name ?? 'Workers Builds: app-runner', head_sha: 'e'.repeat(40), status: 'in_progress', conclusion: null,
+    started_at: new Date().toISOString(), html_url: 'https://example.com/builds/76', app: { slug: 'cloudflare-workers-and-pages' }, ...o,
+  })) });
+}
 const builds = cloudflare && args[0] === 'api' && /\\/commits\\/([0-9a-f]+)\\/check-runs/.exec(args[1]);
 if (builds) {
   const reads = ${JSON.stringify(join(dir, 'gh-cf-reads'))};
