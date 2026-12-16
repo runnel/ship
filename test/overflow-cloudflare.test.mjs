@@ -542,7 +542,9 @@ test('a place whose Worker is still building an earlier commit is passed over; w
 });
 
 test('what does not hold a place: a build that is over, another app\'s or name\'s, one going for longer than a build can, no branch yet', async () => {
-  const old = new Date(Date.now() - 31 * 60_000).toISOString();
+  // placed() waits 25 minutes for a build (timeoutMin), so one still going holds its place for 35.
+  const old = new Date(Date.now() - 36 * 60_000).toISOString();
+  const recent = new Date(Date.now() - 34 * 60_000).toISOString();
   for (const [what, tip] of [
     ['over', [{ status: 'completed', conclusion: 'failure' }]], ['another app', [{ app: { slug: 'github-actions' } }]],
     ['another name', [{ name: 'Workers Builds: other-worker' }]], ['lost its end', [{ started_at: old }]],
@@ -552,6 +554,11 @@ test('what does not hold a place: a build that is over, another app\'s or name\'
     assert.equal(await gate.claim(), true, what);
     await gate.release();
   }
+  const going = await setup({ builds: { tip: [{ started_at: recent }] } });
+  assert.equal(await (await gateFor(going, placed(1))).gate.claim(), false, 'a build past Cloudflare\'s documented limit but within the wait still holds it');
+  const longer = await setup({ builds: { tip: [{ started_at: old }] } });
+  const waitsLonger = await gateFor(longer, placed(1, { timeoutMin: 40 }));
+  assert.equal(await waitsLonger.gate.claim(), false, 'a check that waits 40 minutes keeps it shut longer');
   assert.equal(placeLock('acme/app-runner', 'run/x'), 'cloudflare-acme_app-runner_run_x');
   assert.notEqual(placeLock('acme/one', 'run'), placeLock('acme/two', 'run'), 'two runners never share a place');
   const fresh = await setup({ builds: { noBranch: true } });

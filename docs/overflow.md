@@ -122,7 +122,7 @@ so. Cloudflare is tried first: a check goes when `minAhead` waiters are ahead of
 group of the check, and a place is free. The places are its own (`maxRunning` of them, from the first, each
 locked as `cloudflare-<repo>_<branch>`), so they never take GitHub's, nor another repository's runner's. A place is not free while another
 check holds it, nor while its Worker is still building an earlier commit (a check run of the place's name
-on the branch's tip that is not over, and started less than 30 minutes ago): a build a check gave up on runs
+on the branch's tip that is not over, and started less than `timeoutMin` + 10 minutes ago): a build a check gave up on runs
 on, and a commit pushed behind it would wait for it. Otherwise the GitHub rules apply exactly as before,
 with its reserve untouched. The line is looked at when the check arrives and once a minute while it waits.
 `ship check --cloudflare` goes without looking at the line (`--github` and `--cloudflare` together are
