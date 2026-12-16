@@ -212,11 +212,13 @@ const cloudflare = ${JSON.stringify(cloudflare)};
 // A branch rather than a commit: the check runs of its tip, which a gate reads to see whether the place's
 // Worker is still building. \`tip\` lists them (default none), for every branch or as { <branch>: [...] }, as
 // builds of the right app and name still going;
-// \`tipFails\` makes the read fail, \`noBranch\` answers as GitHub does for a branch that does not exist.
+// \`tipFails\` makes the read fail, \`noBranch\` and \`emptyRepo\` answer as GitHub does for a branch that does not
+// exist and a repository with no commit.
 const tip = cloudflare && args[0] === 'api' && /\\/commits\\/([^/?]+)\\/check-runs/.exec(args[1]);
 if (tip && !/^[0-9a-f]{40}$/.test(tip[1])) {
   if (cloudflare.tipFails) { process.stderr.write('HTTP 502: Bad Gateway\\n'); process.exit(1); }
   if (cloudflare.noBranch) { process.stderr.write('HTTP 422: No commit found for SHA: ' + tip[1] + '\\n'); process.exit(1); }
+  if (cloudflare.emptyRepo) { process.stderr.write('HTTP 409: Git Repository is empty.\\n'); process.exit(1); }
   const listed = Array.isArray(cloudflare.tip) ? cloudflare.tip : (cloudflare.tip ?? {})[tip[1]] ?? [];
   reply({ total_count: listed.length, check_runs: listed.map((o) => ({
     id: 76, name: cloudflare.name ?? 'Workers Builds: app-runner', head_sha: 'e'.repeat(40), status: 'in_progress', conclusion: null,

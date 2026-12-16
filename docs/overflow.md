@@ -57,7 +57,7 @@ main, ends in success, ship posts `local-ci` with `· on GitHub` in the descript
 run. Anything else (a red run, a cancelled one, one that is not started after 5 minutes or has no result
 after `timeoutMin`, GitHub not answering, a failed start) sends the check back to its old place in
 line, with a `! … back in line on this machine` line, and this machine gives the verdict (or Cloudflare, when it
-was full when the check went and takes it now). A red on GitHub may be GitHub's, so it never reads as a red check, with one exception: a land's
+has not had the check yet and takes it now). A red on GitHub may be GitHub's, so it never reads as a red check, with one exception: a land's
 [pre-check](checks-and-merge.md#land) takes a run that was red at a step of one of its groups (ship's own
 `✗ <group>: <command>` line in the job's log) as its verdict. It posts `local-ci` failure as
 `<group>: <command> failed · vs main@… · on GitHub`, linked to the run, and the land ends with exit 1. A
@@ -119,8 +119,8 @@ overflow: {
 
 **When a check goes.** Only a check in the heavy lane, never a deploy, and only when main's own config says
 so. Cloudflare is tried first: a check goes when `minAhead` waiters are ahead of it, `groups` takes every
-group of the check, and a place is free. The places are its own (`cloudflare-0` ...: `maxRunning` of them,
-the first on the first place's branch), so they never take GitHub's. A place is not free while another
+group of the check, and a place is free. The places are its own (`maxRunning` of them, from the first, each
+locked as `cloudflare-<repo>_<branch>`), so they never take GitHub's, nor another repository's runner's. A place is not free while another
 check holds it, nor while its Worker is still building an earlier commit (a check run of the place's name
 on the branch's tip that is not over, and started less than 30 minutes ago): a build a check gave up on runs
 on, and a commit pushed behind it would wait for it. Otherwise the GitHub rules apply exactly as before,

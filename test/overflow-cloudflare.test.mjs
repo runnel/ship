@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { runCheck as realRunCheck, checkOnce } from '../lib/check.mjs';
 import { ownerInfo, tryLock } from '../lib/lock.mjs';
 import { firstGate } from '../lib/overflow.mjs';
-import { BUILD_APP, buildVerdict, cloudflareGate, overlayFiles } from '../lib/overflow-cloudflare.mjs';
+import { BUILD_APP, buildVerdict, cloudflareGate, overlayFiles, placeLock } from '../lib/overflow-cloudflare.mjs';
 import { checkRuns } from '../lib/github.mjs';
 import { fakeGh, git, killQuietly, longLine, prepareCheck, setupCheck, spawnCheckLeader, stopBackground, tempDir, tracked, waitUntil } from './helpers.mjs';
 
@@ -50,8 +50,11 @@ const inRunner = (s, path, ref = 'refs/heads/run') => git(['--git-dir', s.runner
 const treeOf = async (s, ref) => (await git(['--git-dir', s.runner, 'ls-tree', '-r', ref])).split('\n').filter((l) => l && !l.includes('\t.ship-run/')).join('\n');
 const ledgerExists = (s) => stat(join(s.deps.overflowRoot, 'runs.jsonl')).then(() => true, () => false);
 // Held by this live process, a place that was not given back cannot be taken.
-const assertPlaceFree = async (s, kind = 'cloudflare', n = 0) => {
-  const free = await tryLock(join(s.deps.tmpRoot, 'lanes', `${kind}-${n}`), await ownerInfo());
+// The lock of the one place of CLOUDFLARE, and of place n of placed(...) below.
+const CF = placeLock(CLOUDFLARE.repo, CLOUDFLARE.branch);
+const cfPlace = (n) => placeLock(CLOUDFLARE.repo, `run-${n}`);
+const assertPlaceFree = async (s, name = CF) => {
+  const free = await tryLock(join(s.deps.tmpRoot, 'lanes', name), await ownerInfo());
   assert.ok(free, 'the place is free again');
   await free();
 };
@@ -89,7 +92,7 @@ test('a long line: Cloudflare takes the check first, ship posts the green, nothi
 test('Cloudflare is full: GitHub takes the check, and says why Cloudflare did not', { timeout: 60_000 }, async () => {
   const s = await setup({ overflow: { minAhead: 1 } });
   const line = await longLine(s);
-  const taken = await tryLock(join(s.deps.tmpRoot, 'lanes', 'cloudflare-0'), await ownerInfo({ repo: 'o/x', pr: 3 }));
+  const taken = await tryLock(join(s.deps.tmpRoot, 'lanes', CF), await ownerInfo({ repo: 'o/x', pr: 3 }));
   try {
     assert.equal(await runCheck({ cwd: s.work, deps: s.deps }), 0);
   } finally {
@@ -140,7 +143,7 @@ test('--cloudflare goes without a line, and a full Cloudflare still holds it bac
   assert.equal(await runCheck({ cwd: go.work, cloudflare: true, deps: go.deps }), 0);
   assert.equal((await pushes(go)).length, 1);
   const full = await setup({ cloudflare: { minAhead: 5 } });
-  const taken = await tryLock(join(full.deps.tmpRoot, 'lanes', 'cloudflare-0'), await ownerInfo({ repo: 'o/x', pr: 3 }));
+  const taken = await tryLock(join(full.deps.tmpRoot, 'lanes', CF), await ownerInfo({ repo: 'o/x', pr: 3 }));
   assert.equal(await runCheck({ cwd: full.work, cloudflare: true, deps: full.deps }), 0);
   await taken();
   assert.equal((await pushes(full)).length, 0);
@@ -330,6 +333,7 @@ backHere('a genuine neutral beside a genuine green', { runs: [[{ conclusion: 'ne
 backHere('the build never starts, as a skipped one does not', { runs: [[]] }, { why: /had not started after/, queueMs: 30 });
 backHere('another app\'s check run does not count as the build having started', { runs: [[{ app: { slug: 'github-actions' }, status: 'in_progress', conclusion: null }]] }, { why: /had not started after/, queueMs: 30 });
 backHere('a check run of another name does not count as the build having started', { runs: [[{ name: 'Workers Builds: other-worker', status: 'in_progress', conclusion: null }]] }, { why: /had not started after/, queueMs: 30 });
+backHere('the build never starts within the config\'s startMin', { runs: [[]] }, { why: /had not started after 0 min/, cloudflare: { startMin: 0.0005 } });
 backHere('GitHub stops answering', { readFails: 1e6 }, { why: /GitHub has not answered/, blindMs: 30 });
 
 // Anything but green from Cloudflare may be Cloudflare's own failure: GitHub, not tried yet, may still take the
@@ -349,7 +353,7 @@ test('Cloudflare does not say green: GitHub takes the check next, and gives the 
   noRedStatus(st);
   assert.match(st.at(-1).description, /on GitHub$/);
   await assertPlaceFree(s);
-  await assertPlaceFree(s, 'github');
+  await assertPlaceFree(s, 'github-0');
 });
 
 test('neither remote says green: each is tried once, and this machine gives the verdict', { timeout: 60_000 }, async () => {
@@ -470,7 +474,7 @@ test('Ctrl-C while on Cloudflare says error and frees the place; there is no run
     await run.exited;
     assert.equal((await s.statuses()).at(-1).state, 'error');
     assert.equal((await cancels(s)).length, 0, 'the build cannot be cancelled from here, and nothing else is');
-    await assert.rejects(stat(join(s.deps.tmpRoot, 'lanes', 'cloudflare-0')), { code: 'ENOENT' }, 'given back, not left for the next to take over');
+    await assert.rejects(stat(join(s.deps.tmpRoot, 'lanes', CF)), { code: 'ENOENT' }, 'given back, not left for the next to take over');
   } finally {
     run.kill();
     killQuietly(run.child.pid);
@@ -501,7 +505,7 @@ test('Cloudflare has places of its own: GitHub\'s are not used, and each is held
   const won = [];
   for (const g of gates) won.push(await g.claim());
   assert.deepEqual(won, [true, true, false]);
-  assert.deepEqual(gates.map((g) => g.place?.dir.split('/').at(-1) ?? null), ['cloudflare-0', 'cloudflare-1', null]);
+  assert.deepEqual(gates.map((g) => g.place?.dir.split('/').at(-1) ?? null), [cfPlace(0), cfPlace(1), null]);
   assert.ok(lines.some((l) => /^· Cloudflare: 2 run\(s\) going already$/.test(l)));
   const free = await tryLock(join(s.deps.tmpRoot, 'lanes', 'github-0'), await ownerInfo());
   assert.ok(free, 'GitHub\'s place was not touched');
@@ -528,9 +532,9 @@ test('a place whose Worker is still building an earlier commit is passed over; w
   assert.equal(await first.gate.claim(), true);
   assert.equal(first.gate.place.branch, 'run-1');
   assert.equal(first.gate.place.checkName, 'Workers Builds: app-runner-1');
-  assert.equal(first.gate.place.dir.split('/').at(-1), 'cloudflare-1');
+  assert.equal(first.gate.place.dir.split('/').at(-1), cfPlace(1));
   assert.ok(first.lines.includes('▸ running on Cloudflare Workers Builds instead (run-1)'), first.lines.join('\n'));
-  await assertPlaceFree(s, 'cloudflare', 0); // looked at and given back
+  await assertPlaceFree(s, cfPlace(0)); // looked at and given back
   const second = await gateFor(s, placed(2), 2);
   assert.equal(await second.gate.claim(), false);
   assert.deepEqual(second.lines, ['· Cloudflare: 1 run(s) going, 1 place(s) still building a commit no check waits for']);
@@ -548,10 +552,16 @@ test('what does not hold a place: a build that is over, another app\'s or name\'
     assert.equal(await gate.claim(), true, what);
     await gate.release();
   }
+  assert.equal(placeLock('acme/app-runner', 'run/x'), 'cloudflare-acme_app-runner_run_x');
+  assert.notEqual(placeLock('acme/one', 'run'), placeLock('acme/two', 'run'), 'two runners never share a place');
   const fresh = await setup({ builds: { noBranch: true } });
   const { gate } = await gateFor(fresh, placed(1));
   assert.equal(await gate.claim(), true, 'a branch that does not exist has built nothing');
   await gate.release();
+  const empty = await setup({ builds: { emptyRepo: true } });
+  const none = await gateFor(empty, placed(1));
+  assert.equal(await none.gate.claim(), true, 'nor has a repository with no commit');
+  await none.gate.release();
 });
 
 test('a runner whose builds cannot be read: the place is not taken, and the check says why', async () => {
