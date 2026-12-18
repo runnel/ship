@@ -74,7 +74,8 @@ this result. A main that moved in any other way does not stop a check. A look th
 or takes more than 30 s (GitHub unreachable, a hung fetch) says nothing, and the check goes on.
 Stopping only ends work in progress: a check that has finished posts its verdict as before.
 
-`ship queue` shows the lanes on one screen, read only. For each lane it shows the holder (the pull
+`ship queue` shows the lanes on one screen, read only. On a terminal it is cut down to who
+is in, who is next and when; `ship queue | cat` prints everything described here. For each lane it shows the holder (the pull
 request or command, how long it has held the lane, the usual run time, and how long ago its log
 was last written) and the waiters in line order with how long each has waited and when it should
 start. `ship queue` labels each waiter `deploy work, ahead of checks`, `land check, ahead of other

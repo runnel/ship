@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { byNumber, clearanceLines, migrationPrefix, prefixClashes } from '../lib/migrations.mjs';
+import { byNumber, clearanceLines, migrationDescription, migrationPrefix, prefixClashes } from '../lib/migrations.mjs';
 
 test('the prefix is the leading digits of the file name', () => {
   assert.equal(migrationPrefix('db/507_add_x.sql'), '507');
@@ -43,4 +43,21 @@ test('the ledger summary counts applied, found-in-place and acked files apart an
     '  newest acked only: 1000_g.sql (acked t7), 004_d.sql (acked t4)',
   ]);
   assert.deepEqual(clearanceLines(files, new Map()), ['  proof: 0 applied and proven by ship, 0 found in place and recorded, 0 acked only (never checked against the database)']);
+});
+
+test('a migration is described by the first paragraph of its opening comment', () => {
+  const of = (sql, opts) => migrationDescription('db/007_things.sql', sql, opts);
+  assert.equal(of('-- 007 — things.note: what staff wrote\n-- down about it.\n-- ship:verify column public.things.note\nselect 1;'), 'things.note: what staff wrote down about it.');
+  assert.equal(of('\n-- 007_things.sql\n--\n-- Adds the   things table.\n--\n-- Why: a long story.\n'), 'Adds the things table.');
+  assert.equal(of('-- ship:verify table public.things\n-- Adds it.\ncreate table public.things ();\n-- not this'), 'Adds it.');
+  assert.equal(of('-- ======\n-- Migration 007: adds it.\n-- ======\n'), 'adds it.');
+  for (const none of ['', 'create table public.things ();\n-- Adds it.\n', '-- ship:verify table public.things\nselect 1;']) assert.equal(of(none), '', JSON.stringify(none));
+  assert.equal(migrationDescription('db/seed.sql', '-- Adds it.'), 'Adds it.');
+});
+
+test('a long description is cut after a sentence, or after a word where the first sentence is the long one', () => {
+  const of = (text, max) => migrationDescription('db/007_things.sql', `-- ${text}`, { max });
+  assert.equal(of('One two three. Four five six. Seven eight nine.', 35), 'One two three. Four five six. …');
+  assert.equal(of('One two three four five six seven', 20), 'One two three four …');
+  assert.equal(of('One two.', 8), 'One two.');
 });
