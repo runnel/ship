@@ -9,8 +9,8 @@ import { acquire, ownerInfo, processStartTime } from '../lib/lock.mjs';
 import { parseLogName, runtimeOf, readHistory, usualFor, readLanes, snapshot, render, renderLand, runQueue, kindOf, queueScreen } from '../lib/queue.mjs';
 import { readLandLines } from '../lib/land-line.mjs';
 import { LANE_PRIORITY } from '../lib/shared.mjs';
-import { PLAIN_SCREEN } from '../lib/screen.mjs';
-import { tempDir, waitUntil } from './helpers.mjs';
+import { PLAIN_SCREEN, banner } from '../lib/screen.mjs';
+import { git, makeOrigin, tempDir, waitUntil } from './helpers.mjs';
 
 const MIN = 60_000;
 const NOW = Date.parse('2026-11-01T16:30:00Z');
@@ -424,6 +424,7 @@ test('ship queue end to end prints the land line after the lanes and before the 
   assert.equal(lines.at(-1).startsWith('Estimates use'), true);
 });
 
+const TOP = (title = 'SHIP') => ['', ...banner(title, PLAIN_SCREEN), ''];
 const USUAL = { n: 20, median: 5 * MIN, high: 9 * MIN };
 const holder = (extra = {}) => ({ text: 'acme/app PR #12', since: new Date(NOW - 3 * MIN).toISOString(), heldMs: 3 * MIN, usual: USUAL, stale: false, stuck: false, log: { file: '/x.log', quietMs: 2000 }, ...extra });
 
@@ -435,7 +436,7 @@ test('on a terminal: who is in, who is next and when, in columns', () => {
   ];
   const land = [{ repo: 'acme/app', holder: { pr: 12, headSha: 'a'.repeat(40), since: new Date(NOW - 6 * MIN).toISOString() }, stale: false, waiters: [{ arrivedAt: NOW - MIN, owner: { pr: 13 } }] }];
   assert.deepEqual(queueScreen(lanes, land, NOW, PLAIN_SCREEN), [
-    '',
+    ...TOP(),
     '  Heavy lane   in use · 2 waiting',
     '    ▸ app #12      3m00s of ~5m',
     '    1 app deploy   starts in ~2m',
@@ -451,24 +452,32 @@ test('on a terminal: who is in, who is next and when, in columns', () => {
     '    1 #13   waited 1m00s',
     '',
   ]);
-  assert.deepEqual(queueScreen([{ name: 'heavy', holder: null, waiters: [] }, { name: 'light', holder: null, waiters: [] }], [], NOW, PLAIN_SCREEN), ['', '  Heavy lane   free', '  Light lane   free', '']);
+  assert.deepEqual(queueScreen([{ name: 'heavy', holder: null, waiters: [] }, { name: 'light', holder: null, waiters: [] }], [], NOW, PLAIN_SCREEN), [...TOP(), '  Heavy lane   free', '  Light lane   free', '']);
 });
 
 test('on a terminal: a holder that looks stuck or is gone is said under its row', () => {
-  const screen = (h) => queueScreen([{ name: 'heavy', holder: h, waiters: [] }], [], NOW, PLAIN_SCREEN);
-  assert.equal(screen(holder({ stuck: true, log: { quietMs: 7 * MIN } }))[3], '    ! possibly stuck: no output for 7m00s');
-  assert.equal(screen(holder({ stuck: true }))[3], '    ! possibly stuck, but still writing its log');
-  assert.equal(screen(holder({ stuck: true, log: null }))[3], '    ! possibly stuck');
-  assert.equal(screen(holder({ stale: true }))[3], '    ✗ its process is gone: the next in line takes over');
+  const screen = (h) => queueScreen([{ name: 'heavy', holder: h, waiters: [] }], [], NOW, PLAIN_SCREEN).slice(TOP().length);
+  assert.equal(screen(holder({ stuck: true, log: { quietMs: 7 * MIN } }))[2], '    ! possibly stuck: no output for 7m00s');
+  assert.equal(screen(holder({ stuck: true }))[2], '    ! possibly stuck, but still writing its log');
+  assert.equal(screen(holder({ stuck: true, log: null }))[2], '    ! possibly stuck');
+  assert.equal(screen(holder({ stale: true }))[2], '    ✗ its process is gone: the next in line takes over');
 });
 
-test('ship queue draws the screen only when its output goes straight to a terminal', async () => {
-  const deps = { tmpRoot: await tempDir(), logRoot: await tempDir(), nowMs: NOW };
-  const run = async (screen) => {
+test('ship queue draws the screen only when its output goes straight to a terminal, under the title of the repository it stands in', async () => {
+  const root = await tempDir();
+  const deps = { tmpRoot: await tempDir(), logRoot: await tempDir(), mirrorRoot: root, nowMs: NOW };
+  const run = async (screen, cwd = root) => {
     const lines = [];
-    assert.equal(await runQueue({ deps: { ...deps, out: Object.assign((l) => lines.push(l), screen && { screen }) } }), 0);
+    assert.equal(await runQueue({ cwd, deps: { ...deps, out: Object.assign((l) => lines.push(l), screen && { screen }) } }), 0);
     return lines;
   };
+  const free = ['  Heavy lane   free', '  Light lane   free', ''];
   assert.deepEqual(await run(null), ['heavy lane: free', 'light lane: free']);
-  assert.deepEqual(await run(PLAIN_SCREEN), ['', '  Heavy lane   free', '  Light lane   free', '']);
+  assert.deepEqual(await run(PLAIN_SCREEN), [...TOP(), ...free], 'not in a repository');
+
+  const { origin, work } = await makeOrigin({ 'ship.config.mjs': "export default ({ root }) => ({\n  repo: 'acme/app',\n  title: 'Acme App', // the name\n});\n" });
+  await git(['remote', 'set-url', 'origin', 'https://github.com/acme/app.git'], work);
+  assert.deepEqual(await run(PLAIN_SCREEN, work), [...TOP(), ...free], 'no mirror yet');
+  await git(['clone', '--bare', '--quiet', origin, join(root, 'acme__app.git')], root);
+  assert.deepEqual(await run(PLAIN_SCREEN, work), [...TOP('Acme App'), ...free]);
 });

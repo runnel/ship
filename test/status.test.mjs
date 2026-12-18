@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { addAcks, addProof, writeHold } from '../lib/state.mjs';
 import { runStatus } from '../lib/status.mjs';
-import { PLAIN_SCREEN } from '../lib/screen.mjs';
+import { PLAIN_SCREEN, banner } from '../lib/screen.mjs';
 import { at, setupDeploy } from './deploy-fixture.mjs';
 
 test('status shows live, pending, holds, an undeployed newest version and migrations', async () => {
@@ -142,7 +142,7 @@ test('on a terminal: one row per deployable in columns, what there is to know un
     return s.lines.join('\n');
   };
   const waiting = await status();
-  assert.match(waiting, new RegExp(`^\\n  SHIP   main ${s.head.slice(0, 7)}\\n\\n`));
+  assert.ok(waiting.startsWith(['', ...banner('SHIP', PLAIN_SCREEN), '', `  main   ${s.head.slice(0, 7)}`, '', '  '].join('\n')), waiting);
   assert.match(waiting, /^ {2}! app {10}[0-9a-f]{7} .*\n {6}pending: 1 commit\(s\).*\n {6}held since .*: looking into it$/m);
   assert.match(waiting, new RegExp(`^  ✓ tick {9}${s.head.slice(0, 7)}  `, 'm'));
   assert.match(waiting, /^ {2}! migrations {3}1 waiting\n(?: {6}.*\n)* {8}ship migrations apply 002_b\.sql$/m);
