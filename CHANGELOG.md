@@ -40,6 +40,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A land that waits out `liveWaitHours` names the hold on a deployable it touches in its last line.
 - A land records its floors under the head before the merge, so a deploy in the moments before GitHub names the merge commit is held to them too.
 - A git killed outright no longer leaves the shared mirror locked: ref, `packed-refs`, `HEAD` and `config` locks older than a minute are removed before the next fetch.
+- A short GitHub outage no longer ends a deploy (or a check, merge or land) at a fetch of the mirror: a fetch that fails with a 5xx answer, a name that does not resolve, a broken connection or a time-out is tried again up to five times over a little more than a minute, within the fetch's time limit where it has one, with a line before each wait. A refused login or a missing repository still fails at once. The wait after a merge does not retry inside a tick: its next tick is the retry. The first clone of a mirror is not retried.
 
 ## 0.2 - 2026-11-11
 
