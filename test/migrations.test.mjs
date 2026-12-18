@@ -63,10 +63,16 @@ test('a long description is cut after a sentence, or after a word where the firs
 });
 
 test('a migration that goes after the deploy says so in its comments, wherever they stand', () => {
-  assert.equal(codeFirstNote('-- Drops it.\n--\n-- Nothing reads it. Run only AFTER the deploy: the old app\n-- still reads it. More.\ndrop table public.things;'), 'Run only AFTER the deploy: the old app still reads it');
-  assert.equal(codeFirstNote('-- Code first (docs/order.md): the old app calls it.'), 'Code first (docs/order.md): the old app calls it.');
-  assert.equal(codeFirstNote('-- Applied before the code that writes it deploys.\nselect 1; -- code'), null);
-  assert.equal(codeFirstNote("comment on table public.things is 'code first';"), null);
-  const long = codeFirstNote(`-- Code first: ${'word '.repeat(60)}`);
-  assert.ok(long.length <= 162 && long.endsWith('word …'), long);
+  for (const [sql, want] of [
+    ['-- Drops it.\n--\n-- Nothing reads it. Run only AFTER the deploy: the old app\n-- still reads it. More.\ndrop table public.things;', 'Run only AFTER the deploy: the old app still reads it'],
+    ['-- Code first (docs/order.md): the old app calls it.', 'Code first (docs/order.md): the old app calls it'],
+    ['-- Code-first. Adds it.', 'Code-first'],
+    ['-- Run after deploy.', 'Run after deploy'],
+    ['-- Goes in after the new code is live; adds it.', 'Goes in after the new code is live'],
+    ['-- Safe before or after the deploy.', null],
+    ['-- Applied before the code that writes it deploys.\nselect 1; -- code', null],
+    ["comment on table public.things is 'code first';", null],
+  ]) assert.equal(codeFirstNote(sql), want, sql);
+  const long = codeFirstNote(`-- ${'before '.repeat(40)} code first: ${'word '.repeat(60)}`);
+  assert.ok(long.startsWith('… code first: word') && long.endsWith('word …') && long.length <= 165, long);
 });

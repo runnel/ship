@@ -72,7 +72,7 @@ test('conditions become boolean expressions; a missing object reads as "does not
 test('the dry run runs the file as a string inside a DO block in one transaction that always ends in the marker', () => {
   const conditions = parseConditions('-- ship:verify table public.a\n-- ship:verify rls public.a\n').conditions;
   const sql = dryRunSql('begin;\ncreate table public.a (id int)\nnotify pgrst, \'reload schema\';\ncommit;\n', conditions, 'dx1');
-  assert.match(sql, /^begin;\nset local lock_timeout = '5s';\nset local statement_timeout = '120s';\ndo \$dx1\$ declare dx1was jsonb := \(select [^;$]+\); begin execute \$dx1b\$create table public\.a \(id int\)\n\$dx1b\$; raise exception 'DRY_RUN_OK %', \(jsonb_build_object\('results', jsonb_build_array\(jsonb_build_object\('label', 'table public\.a', 'ok', coalesce\(\(/);
+  assert.match(sql, /^begin;\nset local lock_timeout = '5s';\nset local statement_timeout = '120s';\ndo \$dx1\$ declare dx1was jsonb := \(select [^;$]+\); begin execute \$dx1b\$create table public\.a \(id int\)\n\$dx1b\$; set constraints all immediate; raise exception 'DRY_RUN_OK %', \(jsonb_build_object\('results', jsonb_build_array\(jsonb_build_object\('label', 'table public\.a', 'ok', coalesce\(\(/);
   assert.ok(sql.endsWith('::text; end $dx1$;'));
   assert.equal(sql.match(/^begin;$/gm).length, 1, "the file's own begin is removed");
   assert.doesNotMatch(sql, /commit;|notify/);
@@ -102,7 +102,7 @@ test('a probe reads one condition in a read-only transaction that always ends in
 
 test('only the first line of the answer can be the marker: an echo of our own SQL is not a pass', () => {
   const results = [{ label: 'table public.a', ok: true }];
-  const effects = { tables: [], columns: ['public.a.b'], emptied: [], deleted: [], updated: [], retyped: [] };
+  const effects = { tables: [], columns: ['public.a.b'], emptied: [], deleted: [], updated: [], rewritten: [], retyped: [] };
   const dry = (answer) => parseDryRun({ status: 400, body: { message: `ERROR:  P0001: DRY_RUN_OK ${JSON.stringify(answer)}\nCONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE` } });
   assert.deepEqual(dry({ results, effects }), { passed: true, results, effects });
   for (const partial of [results, { results }, { results, effects: { ...effects, deleted: null } }]) assert.equal(dry(partial).passed, false, 'an answer without what was measured is no answer');

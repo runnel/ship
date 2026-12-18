@@ -33,7 +33,7 @@ export function fakeSupabase({ project = 'abcdefghijklmnopqrst', token = 'sbp_te
     if (kind === 'dry-run') {
       if (dryMessage) return sqlError(400, dryMessage);
       const results = facts.filter((f) => sql.includes(`'label', '${f.label}'`)).map((f) => ({ label: f.label, ok: f.afterDry ?? f.after }));
-      return sqlError(400, `ERROR:  P0001: DRY_RUN_OK ${JSON.stringify({ results, effects: { tables: [], columns: [], emptied: [], deleted: [], updated: [], retyped: [], ...effects } })}\nCONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE`);
+      return sqlError(400, `ERROR:  P0001: DRY_RUN_OK ${JSON.stringify({ results, effects: { tables: [], columns: [], emptied: [], deleted: [], updated: [], rewritten: [], retyped: [], ...effects } })}\nCONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE`);
     }
     if (kind === 'check') {
       const fact = facts.find((f) => sql.includes(f.match));

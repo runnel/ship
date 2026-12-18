@@ -67,10 +67,11 @@ What a migration **deletes** and **changes** is measured by the dry run, not rea
 the file has really run, so a function, a trigger, a cascade or SQL it builds itself counts like any
 statement. Ship compares the tables and columns before and after it and reads the transaction's own
 row counters (`pg_stat_xact_all_tables`): dropped tables and columns, truncated tables and deleted
-rows are deletions; updated rows and columns with another type are changes. The numbers are those of
+rows are deletions; updated rows, rewritten tables and columns with another type are changes. Deferred
+constraints and their triggers run at the end of the dry run, as they would at the commit. The numbers are those of
 the moment of the dry run. A file without a dry run has no such answer, and the screen says so.
 
-A comment in the file that says `code first` or `after the deploy` is shown as a question: `ship land`
+A comment in the file that says `code first`, `deploy first` or `after the deploy` is shown as a question: `ship land`
 applies first and deploys after.
 
 `ship status` tells the clearances apart, when its output is not a terminal (`proof: N applied and proven by ship, M found in place and

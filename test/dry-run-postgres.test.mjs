@@ -32,6 +32,7 @@ before(async () => {
     create table public.b (id int primary key, a_id int references public.a (id) on delete cascade);
     insert into public.b select i, i from generate_series(1, 5) i;
     create table public.none (id int);
+    create table public.sink (id int); -- an insert that is rolled back leaves a page behind, so it is not surely empty
     create table public."Odd ü" (id int);
     insert into public."Odd ü" values (1);
     create table public.logged (id int);
@@ -40,7 +41,12 @@ before(async () => {
     create function public.purge() returns void language sql as 'delete from public.a where id <= 2';
     create function public.forget() returns trigger language plpgsql as 'begin delete from public."Odd ü"; return new; end';
     create trigger forgets after insert on public.logged for each row execute function public.forget();
-    analyze;`, { env });
+    create table public.stale (id int);
+    analyze;
+    insert into public.stale select generate_series(1, 40);
+    create table public.waits (id int);
+    create function public.late() returns trigger language plpgsql as 'begin delete from public.b where id = 1; return null; end';
+    create constraint trigger late after insert on public.waits deferrable initially deferred for each row execute function public.late();`, { env });
   assert.equal(seeded.status, 200, JSON.stringify(seeded.body));
 });
 after(async () => {
@@ -64,11 +70,17 @@ test('what is dropped, emptied or deleted, however the file does it', { skip }, 
     ['drop table public.none;', ['table public.none (empty)']],
     ['alter table public.a drop column note, drop phone;', ['column public.a.note', 'column public.a.phone']],
     ['drop type public.kind cascade;', ['column public.b.kind']],
-    ['drop schema public cascade; create schema public; create table public.a ();', ['table public.Odd ü (about 1 row)', 'table public.a (about 5 rows)', 'table public.b (about 5 rows)', 'table public.logged (empty)', 'table public.none (empty)']],
+    ['drop schema public cascade; create schema public; create table public.a ();', ['table public.Odd ü (about 1 row)', 'table public.a (about 5 rows)', 'table public.b (about 5 rows)', 'table public.logged (empty)', 'table public.none (empty)', 'table public.sink (empty)', 'table public.stale (about 40 rows)', 'table public.waits (empty)']],
     ['truncate only public.b;', ['all rows of public.b']],
+    ['truncate public.stale;', ['all rows of public.stale']], // analysed while it was empty
+    ['drop table public.stale;', ['table public.stale (about 40 rows)']],
+    ['truncate public.b; analyze public.b;', ['all rows of public.b']],
+    ['truncate public.b; insert into public.b values (9, 1); create index on public.b (a_id);', ['all rows of public.b']],
+    ['alter table public.b add column s timestamptz default clock_timestamp(); truncate public.b;', ['all rows of public.b']],
+    ['insert into public.waits values (1);', ['1 row of public.b']], // a deferred trigger, at the commit
     ['delete from public.b where id = 1;', ['1 row of public.b']],
     ['delete from public.a where id = 1;', ['1 row of public.a', '1 row of public.b']],
-    ['with gone as (delete from public.b returning id) insert into public.none select id from gone;', ['5 rows of public.b']],
+    ['with gone as (delete from public.b returning id) insert into public.sink select id from gone;', ['5 rows of public.b']],
     ['merge into public.b t using public.a s on t.id = s.id when matched then delete;', ['5 rows of public.b']],
     [`do $$ declare r record; begin for r in select 'none' as t loop execute 'drop table public.' || quote_ident(r.t); end loop; end $$;`, ['table public.none (empty)']],
     ['select purge();', ['2 rows of public.a', '2 rows of public.b']],
@@ -81,7 +93,11 @@ test('what is dropped, emptied or deleted, however the file does it', { skip }, 
 test('what is overwritten is a change, not a deletion', { skip }, async () => {
   await cases([
     ['update public.a set phone = null;', [], ['5 rows of public.a']],
-    ['alter table public.a alter column note type varchar(1) using left(note, 1);', [], ['the type of public.a.note']],
+    ['alter table public.a alter column note type varchar(1) using left(note, 1);', [], ['public.a is rewritten', 'the type of public.a.note']],
+    ['alter table public.a alter column phone type text using null;', [], ['public.a is rewritten']],
+    ['alter table public.a add column stamp timestamptz default clock_timestamp();', [], ['public.a is rewritten']],
+    ['alter table public.stale set unlogged;', [], ['public.stale is rewritten']],
+    [`alter type public.kind rename to was; create type public.kind as enum ('y'); alter table public.b alter column kind type public.kind using null;`, [], ['public.b is rewritten', 'the type of public.b.kind']],
   ]);
 });
 
@@ -89,13 +105,24 @@ test('what takes nothing away measures as nothing', { skip }, async () => {
   await cases([
     [`alter table public.a add column added boolean not null default false; comment on column public.a.added is 'drop table public.a';`, []],
     ['create table public.c (id int primary key); insert into public.c values (1); create index on public.c (id);', []],
-    ['alter table public.a add column stamp timestamptz default clock_timestamp();', []], // rewrites the table
-    ['alter table public.none add column stamp timestamptz default clock_timestamp();', []],
+    ['alter table public.none add column stamp timestamptz default clock_timestamp();', []], // rewrites nothing
+    [`set search_path = ''; create table public.c (id int);`, []],
     ['create function public.later() returns void language sql as $f$ delete from public.a $f$;', []],
     ['drop trigger forgets on public.logged; drop function public.forget(); alter table public.b drop constraint b_a_id_fkey;', []],
     ['create temp table mine (id int); drop table mine;', []],
     ['alter table public.a rename to renamed; create view public.a as select * from public.renamed;', []],
   ]);
+});
+
+test('what an earlier transaction on the same connection did is not counted', { skip }, async () => {
+  const sql = `begin; delete from public.b; rollback;\n${dryRunSql('update public.a set note = note where id = 1', conditions, 'dabc')}`;
+  assert.deepEqual(effectsText(parseDryRun(await psqlQuery(sql, { env })).effects), { deletes: [], changes: ['1 row of public.a'] });
+});
+
+test('a constraint that would fail at the commit fails the dry run', { skip }, async () => {
+  const parsed = parseDryRun(await psqlQuery(dryRunSql('alter table public.b alter constraint b_a_id_fkey deferrable initially deferred; insert into public.b values (9, 99);', conditions, 'dabc'), { env }));
+  assert.equal(parsed.passed, false);
+  assert.match(parsed.detail, /violates foreign key constraint/);
 });
 
 test('the dry run leaves everything as it was', { skip }, async () => {
