@@ -9,9 +9,10 @@
 //   applyThrowsCode: the error code of that failure ('ECONNREFUSED' = it never left the machine)
 //   refusalCommits: a refused apply has changed the database all the same (a file that commits part of itself)
 //   dryMessage: the dry run fails with that Postgres message (default: the marker with the results)
+//   effects: what the dry run measured, over nothing at all (see effectsJson in lib/postconditions.mjs)
 //   echoTokenInErrors: every error message repeats the bearer token, as a careless API might
 
-export function fakeSupabase({ project = 'abcdefghijklmnopqrst', token = 'sbp_test_token_0123456789', facts = [], applyStatus = null, applyMessage = 'ERROR:  42P07: relation "x" already exists', applyThrows = 0, applyThrowsCode = null, appliedAnyway = false, refusalCommits = false, dryMessage = null, echoTokenInErrors = false, denyToken = false, unreachable = false } = {}) {
+export function fakeSupabase({ project = 'abcdefghijklmnopqrst', token = 'sbp_test_token_0123456789', facts = [], applyStatus = null, applyMessage = 'ERROR:  42P07: relation "x" already exists', applyThrows = 0, applyThrowsCode = null, appliedAnyway = false, refusalCommits = false, dryMessage = null, effects = {}, echoTokenInErrors = false, denyToken = false, unreachable = false } = {}) {
   const requests = [];
   let throwsLeft = applyThrows === true ? 1 : applyThrows;
   const state = { applied: false };
@@ -32,7 +33,7 @@ export function fakeSupabase({ project = 'abcdefghijklmnopqrst', token = 'sbp_te
     if (kind === 'dry-run') {
       if (dryMessage) return sqlError(400, dryMessage);
       const results = facts.filter((f) => sql.includes(`'label', '${f.label}'`)).map((f) => ({ label: f.label, ok: f.afterDry ?? f.after }));
-      return sqlError(400, `ERROR:  P0001: DRY_RUN_OK ${JSON.stringify(results)}\nCONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE`);
+      return sqlError(400, `ERROR:  P0001: DRY_RUN_OK ${JSON.stringify({ results, effects: { tables: [], columns: [], emptied: [], deleted: [], updated: [], retyped: [], ...effects } })}\nCONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE`);
     }
     if (kind === 'check') {
       const fact = facts.find((f) => sql.includes(f.match));

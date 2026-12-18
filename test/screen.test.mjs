@@ -52,6 +52,7 @@ test('a command is not broken over two lines, and a long word gets a line of its
 test('columns, several lines in one and lines that are coloured already keep their shape', () => {
   assert.equal(styleLine('  file         db/1.sql', PLAIN_SCREEN), '  file         db/1.sql');
   assert.equal(styleLine('', PLAIN_SCREEN), '');
+  assert.equal(styleLine('  | -- one two three four', { ...PLAIN_SCREEN, width: 16 }), '  | -- one two\n  | three four', 'SQL stays behind its bar');
   assert.equal(styleLine('✗ first\nDETAIL:  second', PLAIN_SCREEN), '✗ first\nDETAIL:  second');
   const painted = `\x1b[1m${'word '.repeat(30)}\x1b[0m`;
   assert.equal(styleLine(painted, PLAIN_SCREEN), painted);

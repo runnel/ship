@@ -26,7 +26,7 @@ are hashed, shown, dry-run and applied are those of one commit) and then:
    `nextval` leaves a gap in a sequence, which is harmless;
 5. shows what the owner decides on and waits: the file's number and name and the database, what the
    migration is for (the first paragraph of the comment the file starts with), whether the dry run
-   passed, whether a failure leaves the database as it was, what data it deletes (below), and
+   passed, whether a failure leaves the database as it was, what data it deletes or changes (below), and
    earlier migrations not yet cleared. `y` and Enter goes on; `v` shows the whole plan (commit, file,
    size and hash, project, post-conditions with their state now) and the SQL, and asks again;
    anything else cancels. When an earlier send of this file has no recorded result, `y` is not
@@ -63,12 +63,15 @@ fails and says why. The file's own lone `begin;`/`commit;` lines and its `notify
 The dry run takes the file's real locks while it runs, which is why `lock_timeout` (5 s) and
 `statement_timeout` (120 s) are set for it.
 
-What a migration **deletes** is read from its SQL: dropped tables and columns, deleted and truncated
-rows, and what goes with a `cascade` of a type, a domain, an extension or a schema. A `DO` block is
-read, and so are the SQL it builds from text in the file and a function the file both defines and
-calls. A function from elsewhere, or SQL built from a variable, is named as something ship cannot
-tell. This warns about an honest migration; it is no guard: triggers and the functions an `update`
-or an `insert` calls are not followed, and an overwritten value is not a deletion.
+What a migration **deletes** and **changes** is measured by the dry run, not read from the SQL: by then
+the file has really run, so a function, a trigger, a cascade or SQL it builds itself counts like any
+statement. Ship compares the tables and columns before and after it and reads the transaction's own
+row counters (`pg_stat_xact_all_tables`): dropped tables and columns, truncated tables and deleted
+rows are deletions; updated rows and columns with another type are changes. The numbers are those of
+the moment of the dry run. A file without a dry run has no such answer, and the screen says so.
+
+A comment in the file that says `code first` or `after the deploy` is shown as a question: `ship land`
+applies first and deploys after.
 
 `ship status` tells the clearances apart, when its output is not a terminal (`proof: N applied and proven by ship, M found in place and
 recorded, K acked only`, and the newest of each); `ship deploy` treats every kind as cleared. A file

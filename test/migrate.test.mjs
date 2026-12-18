@@ -3,14 +3,15 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { psqlQuery, runMigrationsApply, runVerifyReplay } from '../lib/migrate.mjs';
+import { askOnTty, psqlQuery, runMigrationsApply, runVerifyReplay } from '../lib/migrate.mjs';
 import { buildEnv, run } from '../lib/proc.mjs';
 import { OutcomeUnknown } from '../lib/supabase.mjs';
 import { addAcks, readAcks, readClearances, recordAttempt, unsettledAttempt } from '../lib/state.mjs';
 import { UsageError } from '../lib/shared.mjs';
 import { PLAIN_SCREEN, banner } from '../lib/screen.mjs';
-import { fakeGh, git, makeOrigin, tempDir } from './helpers.mjs';
+import { fakeGh, git, makeOrigin, tempDir, waitUntil } from './helpers.mjs';
 import { fakeSupabase } from './fake-supabase.mjs';
 
 const PROJECT = 'abcdefghijklmnopqrst';
@@ -71,7 +72,7 @@ test('a passing apply: what it is for, dry run, a y, the file as merged, proof f
   assert.equal(s.supabase.of('apply')[0].sql, THINGS, 'the bytes applied are the ones on main');
   const dry = s.supabase.of('dry-run')[0].sql;
   const tag = dry.match(/do \$(\w+)\$/)[1];
-  assert.match(dry, /^begin;\nset local lock_timeout = '5s';\nset local statement_timeout = '120s';\ndo \$\w+\$ begin execute \$\w+b\$-- Adds the things table\./);
+  assert.match(dry, /^begin;\nset local lock_timeout = '5s';\nset local statement_timeout = '120s';\ndo \$\w+\$ declare \w+was jsonb := \(select [^;$]+\); begin execute \$\w+b\$-- Adds the things table\./);
   assert.doesNotMatch(dry, /notify pgrst/, 'the dry run drops the PostgREST notify');
   assert.ok(dry.trimEnd().endsWith(`end $${tag}$;`));
   assert.ok(s.supabase.of('check').every((r) => r.sql.startsWith('begin read only;\ndo $')), 'every read is a read-only transaction');
@@ -188,7 +189,7 @@ test('plan needs no terminal, asks nothing, applies nothing and records nothing'
   assert.match(s.text(), /^▸ migrations apply t\/r main@[0-9a-f]{7}$/m);
   assert.match(s.text(), new RegExp(`target {7}Supabase project ${PROJECT} \\(production\\)`));
   assert.match(s.text(), /dry run {6}passed in one transaction, rolled back/);
-  assert.match(s.text(), /deletes {6}no data found$/m);
+  assert.match(s.text(), /deletes {6}no data\n {2}changes {6}no data$/m);
   assert.match(s.text(), /· plan only: nothing applied, nothing recorded\./);
   assert.deepEqual(s.asked, []);
   assert.equal((await s.clearances()).size, 0);
@@ -227,7 +228,7 @@ test('post-conditions that do not hold at the end of the dry run block the apply
 test('a dry run that cannot succeed inside a transaction is skipped, and says why', async () => {
   const s = await setup({ files: { 'db/002_things.sql': `${THINGS}create index concurrently things_i on public.things (id);\n` } });
   assert.equal(await s.apply(), 0, s.text());
-  assert.match(s.text(), /! No dry run: the file uses CONCURRENTLY, which cannot run inside a transaction/);
+  assert.match(s.text(), /! No dry run, so ship cannot tell what it deletes: the file uses CONCURRENTLY, which cannot run inside a transaction/);
   assert.match(s.text(), /! If it fails, part of it may stay in the database/);
   assert.deepEqual(s.supabase.of('dry-run'), []);
 });
@@ -277,6 +278,7 @@ test('a lost answer is recoverable: the re-run finds the conditions holding and 
   t.deps.fetch = real;
   t.lines.length = 0;
   assert.equal(await t.apply(), 0, t.text());
+  assert.match(t.text(), /· Ship sent it before \(owner@laptop, .*\) and got no answer/);
   assert.doesNotMatch(t.text(), /Ship did not run it/);
   assert.equal(t.asked.at(-1), '  Record it as applied?  Y/N  › ');
   assert.equal((await t.clearances()).get('db/002_things.sql').kind, 'applied', 'ship sent the file, so this is an applied, not a verified');
@@ -466,7 +468,7 @@ test('a file that is one begin…commit block is atomic: the refusal is a safe o
 test('a file with effects that survive a rollback is not dry-run, and says why; a lone SET of a timeout is dropped from the dry run', async () => {
   const s = await setup({ files: { 'db/002_things.sql': `-- ship:verify table public.things\ncreate table public.things (id int);\nselect setval('public.things_id_seq', 1, false);\n` }, api: { facts: THINGS_FACT } });
   assert.equal(await s.apply(), 0, s.text());
-  assert.match(s.text(), /! No dry run: the file uses setval \(a sequence value is not rolled back\)/);
+  assert.match(s.text(), /! No dry run, so ship cannot tell what it deletes: the file uses setval \(a sequence value is not rolled back\)/);
   assert.match(s.text(), /! If it fails, part of it may stay/, 'without a dry run a refusal cannot be called safe');
   assert.deepEqual(s.supabase.of('dry-run'), []);
 
@@ -519,18 +521,40 @@ test('recording a file found in place stops when the conditions no longer hold a
   assert.doesNotMatch(s.text(), /applied, but NOT cleared/);
 });
 
-test('the owner is told what a migration deletes, and what ship cannot tell', async () => {
-  const run = async (sql) => {
-    const s = await setup({ files: { 'db/002_things.sql': `${THINGS}${sql}\n` }, answers: ['n'] });
-    assert.equal(await s.apply(), 1);
-    return s.text();
+test('the owner is told what the dry run saw deleted and changed', async () => {
+  const effects = { tables: [{ name: 'public.old', rows: 120 }], columns: ['public.things.note'], deleted: [{ name: 'public.a', rows: 1 }], updated: [{ name: 'public.b', rows: 312 }] };
+  const s = await setup({ api: { effects }, answers: ['v', 'n'] });
+  assert.equal(await s.apply(), 1);
+  assert.match(s.text(), /^ {2}! Deletes data: table public\.old \(about 120 rows\),\n {4}column public\.things\.note, 1 row of public\.a$/m);
+  assert.match(s.text(), /^ {2}· Changes data: 312 rows of public\.b$/m);
+  assert.doesNotMatch(s.text(), /No data is deleted/);
+  assert.match(s.text(), /^ {2}deletes {6}table public\.old \(about 120 rows\), column public\.things\.note, 1 row of public\.a\n {2}changes {6}312 rows of public\.b$/m);
+});
+
+test('a migration whose comments put the code first is asked about', async () => {
+  const s = await setup({ files: { 'db/002_things.sql': `-- Adds it.\n--\n-- Code first: the old app breaks on it.\n${THINGS}` }, answers: ['n'] });
+  assert.equal(await s.apply(), 1);
+  assert.match(s.text(), /^ {2}! Is the new code live\? The file says: Code first: the old app breaks on it$/m);
+});
+
+test('keys pressed before the question are no answer to it; the next ones are, and an end of input is none', async () => {
+  const terminal = () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let shown = '';
+    output.on('data', (b) => { shown += b; });
+    return { input, output, asked: () => waitUntil(() => shown.includes('Go? ')) };
   };
-  const drops = await run('drop table public.old_things; alter table public.things drop column note;');
-  assert.match(drops, /^ {2}! Deletes data: table public\.old_things, column\n {4}public\.things\.note$/m);
-  assert.doesNotMatch(drops, /No data is deleted/);
-  const calls = await run('select public.tidy();');
-  assert.match(calls, /! May delete data, ship cannot tell: it runs public\.tidy$/m);
-  assert.doesNotMatch(calls, /No data is deleted/);
+  const early = terminal();
+  early.input.write('y\ry');
+  const answer = askOnTty('Go? ', early);
+  await early.asked();
+  early.input.write('n\r');
+  assert.equal(await answer, 'n');
+
+  const closed = terminal();
+  closed.input.end();
+  assert.equal(await askOnTty('Go? ', closed), '');
 });
 
 // verify-replay: the post-conditions read back from a replay database that has just run the file.

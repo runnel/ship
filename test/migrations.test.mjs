@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { byNumber, clearanceLines, migrationDescription, migrationPrefix, prefixClashes } from '../lib/migrations.mjs';
+import { byNumber, clearanceLines, codeFirstNote, migrationDescription, migrationPrefix, prefixClashes } from '../lib/migrations.mjs';
 
 test('the prefix is the leading digits of the file name', () => {
   assert.equal(migrationPrefix('db/507_add_x.sql'), '507');
@@ -60,4 +60,13 @@ test('a long description is cut after a sentence, or after a word where the firs
   assert.equal(of('One two three. Four five six. Seven eight nine.', 35), 'One two three. Four five six. …');
   assert.equal(of('One two three four five six seven', 20), 'One two three four …');
   assert.equal(of('One two.', 8), 'One two.');
+});
+
+test('a migration that goes after the deploy says so in its comments, wherever they stand', () => {
+  assert.equal(codeFirstNote('-- Drops it.\n--\n-- Nothing reads it. Run only AFTER the deploy: the old app\n-- still reads it. More.\ndrop table public.things;'), 'Run only AFTER the deploy: the old app still reads it');
+  assert.equal(codeFirstNote('-- Code first (docs/order.md): the old app calls it.'), 'Code first (docs/order.md): the old app calls it.');
+  assert.equal(codeFirstNote('-- Applied before the code that writes it deploys.\nselect 1; -- code'), null);
+  assert.equal(codeFirstNote("comment on table public.things is 'code first';"), null);
+  const long = codeFirstNote(`-- Code first: ${'word '.repeat(60)}`);
+  assert.ok(long.length <= 162 && long.endsWith('word …'), long);
 });
