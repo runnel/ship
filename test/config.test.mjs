@@ -201,3 +201,11 @@ test('land.recheckGroups: existing check groups, in config order; landRecheckOnl
   assert.deepEqual(validateConfig({ ...base, checks: [{ ...checks[0], paths: [] }, checks[1]] }).checks[0].paths, []);
   assert.throws(() => validateConfig({ ...base, checks: [{ ...checks[0], lane: 'heavy' }, checks[1]], land: { recheckGroups: ['static'] } }), /recheckGroups must be light-lane groups.*: static/);
 });
+
+test('title: words of plain letters, SHIP when there is none', () => {
+  assert.equal(validateConfig(base).title, 'SHIP');
+  assert.equal(validateConfig({ ...base, title: 'Example App' }).title, 'Example App');
+  for (const bad of ['', ' ', 'App 2', 'Näide', 'a  b', 'x'.repeat(25), 7, null]) {
+    assert.throws(() => validateConfig({ ...base, title: bad }), /title must be one or more words/, JSON.stringify(bad));
+  }
+});

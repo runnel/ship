@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { addAcks, addProof, writeHold } from '../lib/state.mjs';
 import { runStatus } from '../lib/status.mjs';
+import { PLAIN_SCREEN, banner } from '../lib/screen.mjs';
 import { at, setupDeploy } from './deploy-fixture.mjs';
 
 test('status shows live, pending, holds, an undeployed newest version and migrations', async () => {
@@ -128,4 +129,25 @@ test('a copy is not taken on trust: a detail without an etag, or one that cannot
   const down = async (url, init) => (isDetail(url) ? new Response('bad gateway', { status: 502 }) : s.cloud.fetch(url, init));
   assert.equal(await runStatus({ cwd: s.work, deps: { ...s.deps, fetch: down } }), 0);
   assert.match(s.lines.join('\n'), /^✗ app: live unknown \(version [0-9a-f]{8} was made outside ship \(no message\); reading it in full failed: Cloudflare GET workers\/scripts\/example-app\/versions\/[0-9a-f-]+: HTTP 502\) · to adopt/m);
+});
+
+test('on a terminal: one row per deployable in columns, what there is to know under it, the title of the config', async () => {
+  const s = await setupDeploy({ options: { migrationApply: APPLY }, change: { 'db/002_b.sql': '', 'app/src/a.ts': '2' }, seed: ({ first, head }) => ({ 'example-app': at(first), 'example-tick': at(head) }) });
+  await addAcks(s.deps.stateRoot, 't/r', ['db/001.sql']);
+  await writeHold(s.deps.stateRoot, 't/r', 'app', { reason: 'looking into it' });
+  const out = Object.assign((l) => s.lines.push(l), { screen: PLAIN_SCREEN });
+  const status = async () => {
+    s.lines.length = 0;
+    assert.equal(await runStatus({ cwd: s.work, deps: { ...s.deps, out } }), 0);
+    return s.lines.join('\n');
+  };
+  const waiting = await status();
+  assert.ok(waiting.startsWith(['', ...banner('SHIP', PLAIN_SCREEN), '', `  main   ${s.head.slice(0, 7)}`, '', '  '].join('\n')), waiting);
+  assert.match(waiting, /^ {2}! app {10}[0-9a-f]{7} .*\n {6}pending: 1 commit\(s\).*\n {6}held since .*: looking into it$/m);
+  assert.match(waiting, new RegExp(`^  ✓ tick {9}${s.head.slice(0, 7)}  `, 'm'));
+  assert.match(waiting, /^ {2}! migrations {3}1 waiting\n(?: {6}.*\n)* {8}ship migrations apply 002_b\.sql$/m);
+  assert.doesNotMatch(waiting, /proof:/);
+
+  await addProof(s.deps.stateRoot, 't/r', { kind: 'applied', file: 'db/002_b.sql', by: 'owner@laptop', sha256: 'a'.repeat(64), mainSha: s.head, checks: 3 });
+  assert.match(await status(), /^ {2}✓ migrations {3}all cleared\n {6}newest 002, \d\d\/\d\d, \d\d:\d\d\n$/m);
 });

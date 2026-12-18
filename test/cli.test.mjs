@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { usageLines } from '../lib/cli.mjs';
+import { PLAIN_SCREEN } from '../lib/screen.mjs';
 
 const BIN = fileURLToPath(new URL('../bin/ship.mjs', import.meta.url));
 const ship = (...args) => promisify(execFile)(process.execPath, [BIN, ...args], { timeout: 20_000 })
@@ -145,4 +147,10 @@ test('ship land takes --pr <number> and --keep-branch: anything else is a usage 
   await usageError(['land', '--pr', 'feat'], 'land: --pr feat: give a pull request number', usage);
   await usageError(['land', '--admin'], 'land: .*--admin', usage);
   await usageError(['land', '12'], 'land: .*12', usage);
+});
+
+test('on a terminal what a command does stands under its syntax; a pipe gets one line per command', () => {
+  const usage = 'usage:\n  ship queue              who waits\n  ship unhold <deployable>   clear the hold of a deployable';
+  assert.deepEqual(usageLines(usage), usage.split('\n'));
+  assert.deepEqual(usageLines(usage, PLAIN_SCREEN), ['usage:', '', '  ship queue', '    who waits', '', '  ship unhold <deployable>', '    clear the hold of a deployable']);
 });

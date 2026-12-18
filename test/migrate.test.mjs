@@ -3,13 +3,15 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { psqlQuery, runMigrationsApply, runVerifyReplay } from '../lib/migrate.mjs';
+import { askOnTty, psqlQuery, runMigrationsApply, runVerifyReplay } from '../lib/migrate.mjs';
 import { buildEnv, run } from '../lib/proc.mjs';
 import { OutcomeUnknown } from '../lib/supabase.mjs';
 import { addAcks, readAcks, readClearances, recordAttempt, unsettledAttempt } from '../lib/state.mjs';
 import { UsageError } from '../lib/shared.mjs';
-import { fakeGh, git, makeOrigin, tempDir } from './helpers.mjs';
+import { PLAIN_SCREEN, banner } from '../lib/screen.mjs';
+import { fakeGh, git, makeOrigin, tempDir, waitUntil } from './helpers.mjs';
 import { fakeSupabase } from './fake-supabase.mjs';
 
 const PROJECT = 'abcdefghijklmnopqrst';
@@ -37,7 +39,7 @@ const LOCK = (deps) => join(deps.tmpRoot, 'locks', 'deploy-t__r');
 
 // A repository whose main holds `files`, a stand-in Supabase API and the deps that join them.
 // `answers` is what the person at the terminal types, in order; `onAsk(n)` runs when the n-th prompt is shown.
-async function setup({ files = { 'db/001_old.sql': '', 'db/002_things.sql': THINGS }, config = CONFIG(APPLY), api = {}, answers = ['yes'], interactive = true, onAsk = null } = {}) {
+async function setup({ files = { 'db/001_old.sql': '', 'db/002_things.sql': THINGS }, config = CONFIG(APPLY), api = {}, answers = ['y'], interactive = true, onAsk = null } = {}) {
   const root = await tempDir('migrate-');
   const { origin, work } = await makeOrigin({ 'ship.config.mjs': config, ...files });
   await git(['remote', 'set-url', 'origin', 'https://github.com/t/r.git'], work);
@@ -62,7 +64,7 @@ async function setup({ files = { 'db/001_old.sql': '', 'db/002_things.sql': THIN
 
 const KINDS_OF_A_FULL_RUN = ['check', 'check', 'dry-run', 'check', 'check', 'apply', 'check', 'check'];
 
-test('a passing apply: plan, dry run, typed yes, the file as merged, proof from the database, then cleared', async () => {
+test('a passing apply: what it is for, dry run, a y, the file as merged, proof from the database, then cleared', async () => {
   const s = await setup();
   assert.equal(await s.apply(), 0, s.text());
   // read, dry-run, (prompt), read again under the lock, apply, read after
@@ -70,25 +72,22 @@ test('a passing apply: plan, dry run, typed yes, the file as merged, proof from 
   assert.equal(s.supabase.of('apply')[0].sql, THINGS, 'the bytes applied are the ones on main');
   const dry = s.supabase.of('dry-run')[0].sql;
   const tag = dry.match(/do \$(\w+)\$/)[1];
-  assert.match(dry, /^begin;\nset local lock_timeout = '5s';\nset local statement_timeout = '120s';\ndo \$\w+\$ begin execute \$\w+b\$-- Adds the things table\./);
+  assert.match(dry, /^begin;\nset local lock_timeout = '5s';\nset local statement_timeout = '120s';\ndo \$\w+\$ declare \w+was jsonb := \(select [^;$]+\); begin execute \$\w+b\$-- Adds the things table\./);
   assert.doesNotMatch(dry, /notify pgrst/, 'the dry run drops the PostgREST notify');
   assert.ok(dry.trimEnd().endsWith(`end $${tag}$;`));
   assert.ok(s.supabase.of('check').every((r) => r.sql.startsWith('begin read only;\ndo $')), 'every read is a read-only transaction');
 
   const text = s.text();
-  assert.match(text, /^▸ migrations apply t\/r main@[0-9a-f]{7}$/m);
-  assert.match(text, /file {9}db\/002_things\.sql {2}\(\d+ lines, \d+ bytes, sha256 [0-9a-f]{12}\) as merged on main/);
-  assert.match(text, new RegExp(`target {7}Supabase project ${PROJECT} \\(production\\)`));
-  assert.match(text, /dry run {6}passed in one transaction, rolled back/);
-  assert.match(text, /· table public\.things {3}\[now: does not hold\]/);
-  assert.match(text, /\| create table public\.things/);
-  assert.match(text, /✓ applied db\/002_things\.sql/);
-  assert.match(text, /✓ 2 post-condition\(s\) hold in the database/);
-  assert.match(text, /✓ cleared for deploy: db\/002_things\.sql \(applied and proven; owner@laptop, sha256 [0-9a-f]{12}\)/);
-  assert.match(text, /! earlier migrations are not cleared yet: db\/001_old\.sql/);
-
-  assert.equal(s.asked.length, 1);
-  assert.match(s.asked[0], /^Apply db\/002_things\.sql to production\? Type "yes"/);
+  assert.equal(text, [
+    '', ...banner('SHIP', PLAIN_SCREEN), '',
+    '  Migration 002  →  production', '  things', '',
+    '  Adds the things table.', '',
+    '  ✓ Dry run passed', '  ✓ If it fails, nothing is changed', '  ✓ No data is deleted',
+    '  ! Not applied yet: 001. Those go first, unless this one does not need them', '',
+    '', // the answer
+    '  ✓ Applied', '  ✓ Checked in the database', '  ✓ Cleared for deploy',
+  ].join('\n'));
+  assert.deepEqual(s.asked, ['  Apply to production?  Y/N  › ']);
   const record = (await s.clearances()).get('db/002_things.sql');
   assert.equal(record.kind, 'applied');
   assert.equal(record.by, 'owner@laptop');
@@ -115,7 +114,7 @@ test('the deploy lock is held for the apply only, not while the owner reads the 
 });
 
 test('the token goes only in the Authorization header: not in the output, not in a recorded error', async () => {
-  const s = await setup({ api: { applyStatus: 400, echoTokenInErrors: true }, answers: ['yes'] });
+  const s = await setup({ api: { applyStatus: 400, echoTokenInErrors: true }, answers: ['y'] });
   assert.equal(await s.apply(), 1);
   assert.match(s.text(), /✗ apply refused: HTTP 400: Failed to run sql query: ERROR: {2}42P07: relation "x" already exists \(Bearer <token>\)/);
   assert.ok(!s.text().includes(s.supabase.token), 'no output line carries the token');
@@ -128,10 +127,10 @@ test('a post-condition that fails after the apply: not cleared, and the failed o
   const s = await setup({ api: { facts: [FACTS[0], { ...FACTS[1], after: false, afterDry: true }] } });
   assert.equal(await s.apply(), 1);
   const text = s.text();
-  assert.match(text, /✓ applied db\/002_things\.sql/);
+  assert.match(text, /✓ Applied$/m);
   assert.match(text, /✗ applied, but NOT cleared: these post-conditions do not hold:\n {4}✗ no-access anon,authenticated public\.things/);
   assert.doesNotMatch(text, /✗ table public\.things/, 'only the failed condition is named');
-  assert.doesNotMatch(text, /✓ cleared for deploy/);
+  assert.doesNotMatch(text, /Cleared for deploy/);
   assert.equal((await s.clearances()).size, 0);
   assert.equal((await readAcks(s.deps.stateRoot, 't/r')).size, 0, 'ship deploy still refuses');
   assert.ok(await unsettledAttempt(s.deps.stateRoot, 't/r', 'db/002_things.sql', (await sha(s))), 'an answered but unproven apply stays an open attempt');
@@ -150,31 +149,47 @@ test('without a terminal nothing is read, sent or recorded', async () => {
   assert.equal((await s.clearances()).size, 0);
 });
 
-test('anything but the typed word cancels before the SQL is sent', async () => {
-  for (const answer of ['y', 'no', '', 'yes please', 'YES!']) {
+test('anything but a yes cancels before the SQL is sent', async () => {
+  for (const answer of ['n', 'no', '', 'yy', 'yes please', 'apply again']) {
     const s = await setup({ answers: [answer] });
     assert.equal(await s.apply(), 1, JSON.stringify(answer));
-    assert.match(s.text(), /✗ cancelled: only "yes" goes on\. Nothing was changed\./);
+    assert.match(s.text(), /· Cancelled\. Nothing was changed\.$/);
     assert.deepEqual(s.supabase.of('apply'), [], JSON.stringify(answer));
     assert.equal((await s.clearances()).size, 0);
   }
-  const spaced = await setup({ answers: [' YES '] });
-  assert.equal(await spaced.apply(), 0, 'case and spaces around yes do not matter');
+  for (const answer of [' Y ', 'YES']) {
+    const s = await setup({ answers: [answer] });
+    assert.equal(await s.apply(), 0, `${JSON.stringify(answer)}: case and spaces do not matter`);
+  }
 });
 
-test('v shows all of the SQL and asks again', async () => {
+test('v shows the whole plan and all of the SQL, and asks again', async () => {
   const long = `${THINGS}${Array.from({ length: 60 }, (_, i) => `-- filler ${i}`).join('\n')}\nselect 1;\n`;
-  const s = await setup({ files: { 'db/002_things.sql': long }, answers: ['v', 'yes'] });
+  const s = await setup({ files: { 'db/001_old.sql': '', 'db/002_things.sql': long }, answers: ['v', 'y'] });
   assert.equal(await s.apply(), 0, s.text());
-  assert.match(s.text(), /\| \(\d+ more line\(s\); type v at the prompt to see all of it\)/);
-  assert.match(s.text(), /\| select 1;/, 'the tail appears after v');
+  const text = s.text();
+  assert.match(text, /^ {2}▸ migrations apply t\/r main@[0-9a-f]{7}$/m);
+  assert.match(text, /file {9}db\/002_things\.sql {2}\(\d+ lines, \d+ bytes, sha256 [0-9a-f]{12}\) as merged on main/);
+  assert.match(text, /· table public\.things {3}\[now: does not hold\]/);
+  assert.match(text, /! earlier migrations are not cleared yet: db\/001_old\.sql/);
+  assert.match(text, /\| create table public\.things/);
+  assert.match(text, /\| select 1;/, 'to the last line');
   assert.equal(s.asked.length, 2);
+  assert.equal(text.match(/Dry run passed/g).length, 1, 'the short screen is not repeated');
+
+  const unseen = await setup({ files: { 'db/002_things.sql': long } });
+  assert.equal(await unseen.apply(), 0);
+  assert.doesNotMatch(unseen.text(), /create table|sha256/, 'without v neither is shown');
 });
 
 test('plan needs no terminal, asks nothing, applies nothing and records nothing', async () => {
   const s = await setup({ interactive: false });
   assert.equal(await s.plan(), 0, s.text());
   assert.deepEqual(s.supabase.requests.map((r) => r.kind), ['check', 'check', 'dry-run']);
+  assert.match(s.text(), /^▸ migrations apply t\/r main@[0-9a-f]{7}$/m);
+  assert.match(s.text(), new RegExp(`target {7}Supabase project ${PROJECT} \\(production\\)`));
+  assert.match(s.text(), /dry run {6}passed in one transaction, rolled back/);
+  assert.match(s.text(), /deletes {6}no data\n {2}changes {6}no data$/m);
   assert.match(s.text(), /· plan only: nothing applied, nothing recorded\./);
   assert.deepEqual(s.asked, []);
   assert.equal((await s.clearances()).size, 0);
@@ -213,28 +228,30 @@ test('post-conditions that do not hold at the end of the dry run block the apply
 test('a dry run that cannot succeed inside a transaction is skipped, and says why', async () => {
   const s = await setup({ files: { 'db/002_things.sql': `${THINGS}create index concurrently things_i on public.things (id);\n` } });
   assert.equal(await s.apply(), 0, s.text());
-  assert.match(s.text(), /dry run {6}skipped: the file uses CONCURRENTLY, which cannot run inside a transaction/);
+  assert.match(s.text(), /! No dry run, so ship cannot tell what it deletes: the file uses CONCURRENTLY, which cannot run inside a transaction/);
+  assert.match(s.text(), /! If it fails, part of it may stay in the database/);
   assert.deepEqual(s.supabase.of('dry-run'), []);
 });
 
-test('conditions that already hold: the SQL is not run, the owner types "record", and the proof is only "verified"', async () => {
-  const s = await setup({ api: { facts: FACTS.map((f) => ({ ...f, before: true })) }, answers: ['record'] });
+test('conditions that already hold: the SQL is not run, the owner is told so, and the proof is only "verified"', async () => {
+  const s = await setup({ api: { facts: FACTS.map((f) => ({ ...f, before: true })) } });
   assert.equal(await s.apply(), 0, s.text());
   assert.deepEqual(s.supabase.of('apply'), []);
   assert.deepEqual(s.supabase.of('dry-run'), []);
   const text = s.text();
-  assert.match(text, /^▸ migrations record /m);
-  assert.match(text, /will run {5}nothing: the SQL is NOT run; the proof is only recorded/);
-  assert.match(text, /! ship did not run this file and never saw these conditions fail\./);
-  assert.match(text, /\| create table public\.things/, 'the SQL is shown');
-  assert.match(s.asked[0], /^Record db\/002_things\.sql as found in place\? Type "record"/);
-  assert.match(text, /✓ cleared for deploy: db\/002_things\.sql \(found in place, not run by ship;/);
+  assert.match(text, /✓ Already in the database: nothing will be run/);
+  assert.match(text, /! Ship did not run it\. Say yes only if you know it was applied/);
+  assert.doesNotMatch(text, /Dry run|deleted|✓ Applied/);
+  assert.deepEqual(s.asked, ['  Record it as already there?  Y/N  › ']);
+  assert.match(text, /✓ Cleared for deploy \(found in place, not run by ship\)/);
   assert.equal((await s.clearances()).get('db/002_things.sql').kind, 'verified');
 
-  const wrongWord = await setup({ api: { facts: FACTS.map((f) => ({ ...f, before: true })) }, answers: ['yes'] });
-  assert.equal(await wrongWord.apply(), 1);
-  assert.match(wrongWord.text(), /✗ cancelled: only "record" goes on\./);
-  assert.equal((await wrongWord.clearances()).size, 0);
+  const declined = await setup({ api: { facts: FACTS.map((f) => ({ ...f, before: true })) }, answers: ['v', 'n'] });
+  assert.equal(await declined.apply(), 1);
+  assert.match(declined.text(), /▸ migrations record /);
+  assert.match(declined.text(), /will run {5}nothing: the SQL is NOT run; the proof is only recorded/);
+  assert.match(declined.text(), /· Cancelled\. Nothing was changed\./);
+  assert.equal((await declined.clearances()).size, 0);
 });
 
 test('a lost answer is recoverable: the re-run finds the conditions holding and records a real "applied"', async () => {
@@ -246,7 +263,7 @@ test('a lost answer is recoverable: the re-run finds the conditions holding and 
 
   // The answer was lost AND the proof could not be recorded in the same run (the database was
   // unreadable): the next run sees an open attempt and the conditions holding.
-  const t = await setup({ api: { applyThrows: 1, appliedAnyway: true }, answers: ['yes', 'yes'] });
+  const t = await setup({ api: { applyThrows: 1, appliedAnyway: true }, answers: ['y', 'y'] });
   const real = t.deps.fetch;
   let afterApply = false;
   t.deps.fetch = async (url, init) => {
@@ -261,14 +278,15 @@ test('a lost answer is recoverable: the re-run finds the conditions holding and 
   t.deps.fetch = real;
   t.lines.length = 0;
   assert.equal(await t.apply(), 0, t.text());
-  assert.match(t.text(), /^! this exact file was sent to the database before \(owner@laptop, .*\) and no result was ever recorded/m);
-  assert.match(t.asked.at(-1), /^Record db\/002_things\.sql as applied\? Type "yes"/);
+  assert.match(t.text(), /· Ship sent it before \(owner@laptop, .*\) and got no answer/);
+  assert.doesNotMatch(t.text(), /Ship did not run it/);
+  assert.equal(t.asked.at(-1), '  Record it as applied?  Y/N  › ');
   assert.equal((await t.clearances()).get('db/002_things.sql').kind, 'applied', 'ship sent the file, so this is an applied, not a verified');
   assert.deepEqual(t.supabase.of('apply').length, 1, 'the SQL was not sent a second time');
 });
 
 test('an apply with no answer and nothing visible yet may still be running: the message says so and a re-run needs "apply again"', async () => {
-  const s = await setup({ api: { applyThrows: 1, appliedAnyway: false }, answers: ['yes', 'yes', 'apply again'] });
+  const s = await setup({ api: { applyThrows: 1, appliedAnyway: false }, answers: ['y', 'y', 'apply again'] });
   assert.equal(await s.apply(), 1);
   assert.match(s.text(), /✗ no answer to the apply, and the post-conditions do not all hold: the statement may still be running or may yet commit\. Do not run it again for now: look at pg_stat_activity first\./);
   assert.doesNotMatch(s.text(), /Running the command again is safe/, 'with no answer, a re-run is not known to be safe');
@@ -276,9 +294,9 @@ test('an apply with no answer and nothing visible yet may still be running: the 
 
   s.lines.length = 0;
   assert.equal(await s.apply(), 1);
-  assert.match(s.text(), /! this exact file was sent to the database before .* no result was ever recorded: that request may still be running/);
-  assert.match(s.asked.at(-1), /Type "apply again"/);
-  assert.match(s.text(), /✗ cancelled: only "apply again" goes on\./);
+  assert.match(s.text(), /! Sent before \(owner@laptop, .*\) and never answered: it may still be running, or be in already/);
+  assert.equal(s.asked.at(-1), '  Send it again?  Type "apply again"  › ');
+  assert.match(s.text(), /· Cancelled: only "apply again" goes on\. Nothing was changed\./, 'a y is not enough');
   assert.equal(s.supabase.of('apply').length, 1);
 
   s.lines.length = 0;
@@ -351,7 +369,7 @@ test('a migration that declares no post-conditions cannot be applied by ship', a
 
 test('post-conditions can sit in a .verify file next to the migration, and a bad declaration names its line', async () => {
   const facts = [FACTS[0], { ...FACTS[1], label: 'no-access anon public.things' }];
-  const beside = await setup({ files: { 'db/002_things.sql': 'create table public.things (id uuid);\n', 'db/002_things.verify': '# the table\nship:verify table public.things   -- notes after the form are fine\n-- ship:verify no-access anon public.things\n' }, api: { facts } });
+  const beside = await setup({ files: { 'db/002_things.sql': 'create table public.things (id uuid);\n', 'db/002_things.verify': '# the table\nship:verify table public.things   -- notes after the form are fine\n-- ship:verify no-access anon public.things\n' }, api: { facts }, answers: ['v', 'y'] });
   assert.equal(await beside.apply(), 0, beside.text());
   assert.match(beside.text(), /post-conditions \(declared in db\/002_things\.sql and db\/002_things\.verify\):/);
   assert.equal((await beside.clearances()).get('db/002_things.sql').checks, 2);
@@ -434,8 +452,7 @@ const THINGS_FACT = [{ label: 'table public.things', match: "to_regclass('public
 test('a file with several transaction blocks is not called atomic: a refusal keeps the attempt open and never says "safe"', async () => {
   const s = await setup({ files: { 'db/002_things.sql': TWO_BLOCKS }, api: { facts: THINGS_FACT, applyStatus: 400 } });
   assert.equal(await s.apply(), 1);
-  assert.match(s.text(), /! this file is NOT one transaction \(its own BEGIN\/COMMIT/);
-  assert.match(s.text(), /will run {5}the file's SQL, as one request$/m);
+  assert.match(s.text(), /! If it fails, part of it may stay in the database/);
   assert.match(s.text(), /✗ Postgres refused the file, and it is not a single transaction, so part of it may have committed\./);
   assert.doesNotMatch(s.text(), /safe/);
   assert.ok(await unsettledAttempt(s.deps.stateRoot, 't/r', 'db/002_things.sql', TWO_BLOCKS && (await import('node:crypto')).createHash('sha256').update(TWO_BLOCKS).digest('hex')), 'the attempt stays open');
@@ -444,16 +461,15 @@ test('a file with several transaction blocks is not called atomic: a refusal kee
 test('a file that is one begin…commit block is atomic: the refusal is a safe one', async () => {
   const s = await setup({ files: { 'db/002_things.sql': ONE_BLOCK }, api: { facts: THINGS_FACT, applyStatus: 400 } });
   assert.equal(await s.apply(), 1);
-  assert.doesNotMatch(s.text(), /NOT one transaction/);
-  assert.match(s.text(), /will run {5}the file's SQL, as one request \(one transaction\)/);
+  assert.match(s.text(), /✓ If it fails, nothing is changed/);
   assert.match(s.text(), /Running the command again is safe\./);
 });
 
 test('a file with effects that survive a rollback is not dry-run, and says why; a lone SET of a timeout is dropped from the dry run', async () => {
   const s = await setup({ files: { 'db/002_things.sql': `-- ship:verify table public.things\ncreate table public.things (id int);\nselect setval('public.things_id_seq', 1, false);\n` }, api: { facts: THINGS_FACT } });
   assert.equal(await s.apply(), 0, s.text());
-  assert.match(s.text(), /dry run {6}skipped: the file uses setval \(a sequence value is not rolled back\)/);
-  assert.match(s.text(), /! this file is NOT one transaction/, 'without a dry run a refusal cannot be called safe');
+  assert.match(s.text(), /! No dry run, so ship cannot tell what it deletes: the file uses setval \(a sequence value is not rolled back\)/);
+  assert.match(s.text(), /! If it fails, part of it may stay/, 'without a dry run a refusal cannot be called safe');
   assert.deepEqual(s.supabase.of('dry-run'), []);
 
   const dump = await setup({ files: { 'db/002_things.sql': `-- ship:verify table public.things\nSET statement_timeout = 0;\nSET lock_timeout = 0;\ncreate table public.things (id int);\n` }, api: { facts: THINGS_FACT } });
@@ -464,17 +480,17 @@ test('a file with effects that survive a rollback is not dry-run, and says why; 
 });
 
 test('a request that never left this machine settles its attempt and leaves nothing to warn about', async () => {
-  const s = await setup({ api: { applyThrows: 1, applyThrowsCode: 'ECONNREFUSED' }, answers: ['yes', 'yes'] });
+  const s = await setup({ api: { applyThrows: 1, applyThrowsCode: 'ECONNREFUSED' }, answers: ['y', 'y'] });
   assert.equal(await s.apply(), 1);
   assert.match(s.text(), /✗ the request never left this machine \(no answer from the Supabase API \(ECONNREFUSED\)\): nothing was sent and nothing was changed\./);
   assert.equal(await unsettledAttempt(s.deps.stateRoot, 't/r', 'db/002_things.sql', await sha(s)), null);
   s.lines.length = 0;
   assert.equal(await s.apply(), 0, s.text());
-  assert.doesNotMatch(s.text(), /sent to the database before/);
+  assert.doesNotMatch(s.text(), /Sent before/);
 });
 
 test('a refusal of a later send does not close an earlier send that may still be running', async () => {
-  const s = await setup({ api: { applyThrows: 1 }, answers: ['yes', 'apply again'] });
+  const s = await setup({ api: { applyThrows: 1 }, answers: ['y', 'apply again'] });
   assert.equal(await s.apply(), 1); // first send: no answer, attempt open
   // second send (apply again): Postgres refuses it because the first one committed meanwhile
   s.supabase.state.applied = false;
@@ -491,7 +507,7 @@ test('a refusal of a later send does not close an earlier send that may still be
 
 test('recording a file found in place stops when the conditions no longer hold at that moment', async () => {
   const facts = FACTS.map((f) => ({ ...f, before: true, after: false }));
-  const s = await setup({ api: { facts }, answers: ['record'] });
+  const s = await setup({ api: { facts } });
   const inner = s.deps.fetch;
   let reads = 0;
   s.deps.fetch = async (url, init) => {
@@ -503,6 +519,42 @@ test('recording a file found in place stops when the conditions no longer hold a
   assert.match(s.text(), /✗ the conditions no longer hold, so nothing was recorded:\n {4}✗ table public\.things/);
   assert.equal((await s.clearances()).size, 0);
   assert.doesNotMatch(s.text(), /applied, but NOT cleared/);
+});
+
+test('the owner is told what the dry run saw deleted and changed', async () => {
+  const effects = { tables: [{ name: 'public.old', rows: 120 }], columns: ['public.things.note'], deleted: [{ name: 'public.a', rows: 1 }], updated: [{ name: 'public.b', rows: 312 }] };
+  const s = await setup({ api: { effects }, answers: ['v', 'n'] });
+  assert.equal(await s.apply(), 1);
+  assert.match(s.text(), /^ {2}! Deletes data: table public\.old \(about 120 rows\),\n {4}column public\.things\.note, 1 row of public\.a$/m);
+  assert.match(s.text(), /^ {2}· Changes data: 312 rows of public\.b$/m);
+  assert.doesNotMatch(s.text(), /No data is deleted/);
+  assert.match(s.text(), /^ {2}deletes {6}table public\.old \(about 120 rows\), column public\.things\.note, 1 row of public\.a\n {2}changes {6}312 rows of public\.b$/m);
+});
+
+test('a migration whose comments put the code first is asked about', async () => {
+  const s = await setup({ files: { 'db/002_things.sql': `-- Adds it.\n--\n-- Code first: the old app breaks on it.\n${THINGS}` }, answers: ['n'] });
+  assert.equal(await s.apply(), 1);
+  assert.match(s.text(), /^ {2}! Is the new code live\? The file says: Code first: the old app breaks on it$/m);
+});
+
+test('keys pressed before the question are no answer to it; the next ones are, and an end of input is none', async () => {
+  const terminal = () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let shown = '';
+    output.on('data', (b) => { shown += b; });
+    return { input, output, asked: () => waitUntil(() => shown.includes('Go? ')) };
+  };
+  const early = terminal();
+  early.input.write('y\ry');
+  const answer = askOnTty('Go? ', early);
+  await early.asked();
+  early.input.write('n\r');
+  assert.equal(await answer, 'n');
+
+  const closed = terminal();
+  closed.input.end();
+  assert.equal(await askOnTty('Go? ', closed), '');
 });
 
 // verify-replay: the post-conditions read back from a replay database that has just run the file.

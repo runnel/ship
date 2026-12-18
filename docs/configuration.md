@@ -34,6 +34,10 @@ export default {
 };
 ```
 
+`title: 'Example App'` (words of the letters A-Z, at most 24 characters; default `SHIP`) is the name
+`ship migrations apply`, `ship status` and `ship queue` show at the top on a terminal. An older ship refuses a
+config with this key, so install the one that knows it first.
+
 A group with `landRecheckOnly: true` is never selected by the files a pull request changes, and
 needs no `paths` (none, or `[]`): only `ship land`'s short re-check runs it ([Land](#land), `recheckGroups`). This is
 how a cheap static group (type check, lint, guards) is named without running it a second time in

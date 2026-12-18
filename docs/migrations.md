@@ -12,9 +12,9 @@ are hashed, shown, dry-run and applied are those of one commit) and then:
    transaction that is always abandoned. Any condition that cannot be read stops the run: a probe
    that did not answer is not "does not hold";
 3. if every post-condition already holds, the SQL is **not** run. Ship tells two cases apart. If it
-   sent this exact file before and never recorded a result (a lost answer), the owner types `yes`
-   and the proof is recorded as `applied`. Otherwise it cannot say who made the conditions hold, so
-   it shows the SQL, warns, asks the owner to type `record`, and records `verified` instead;
+   sent this exact file before and never recorded a result (a lost answer), a `y` records the proof
+   as `applied`. Otherwise it cannot say who made the conditions hold, so it warns that it did not
+   run the file, and a `y` records `verified` instead;
 4. otherwise runs the file and the conditions as a dry run (below); a file that fails, or whose
    post-conditions do not hold at its end, stops here. The dry run is skipped, and the plan says
    why, for a file with `CONCURRENTLY`, `VACUUM`, `ALTER SYSTEM` or `CREATE DATABASE` (they cannot
@@ -24,10 +24,13 @@ are hashed, shown, dry-run and applied are those of one commit) and then:
    a nonzero value in `ms` or `s` no longer than the dry run's own limit, such as a function's
    `set statement_timeout to '2s'`, only stops it sooner and does not count; a comment that names one still does).
    `nextval` leaves a gap in a sequence, which is harmless;
-5. prints the plan (commit, file, size and hash, project, post-conditions with their state now,
-   earlier migrations not yet cleared, the SQL) and waits. The typed word goes on (`yes`; `apply
-   again` when an earlier send of this file has no recorded result), `v` shows all of the SQL,
-   anything else cancels;
+5. shows what the owner decides on and waits: the file's number and name and the database, what the
+   migration is for (the first paragraph of the comment the file starts with), whether the dry run
+   passed, whether a failure leaves the database as it was, what data it deletes or changes (below), and
+   earlier migrations not yet cleared. `y` and Enter goes on; `v` shows the whole plan (commit, file,
+   size and hash, project, post-conditions with their state now) and the SQL, and asks again;
+   anything else cancels. When an earlier send of this file has no recorded result, `y` is not
+   enough: the answer is `apply again`. Keys pressed before the question is shown are dropped;
 6. takes the repository's deploy lock (only now, so an open prompt blocks nobody), reads the
    database and the attempts again and cancels if anything differs from the plan (a second terminal
    that sent the file meanwhile included), writes an *attempt* line with an id, and sends the file
@@ -60,7 +63,18 @@ fails and says why. The file's own lone `begin;`/`commit;` lines and its `notify
 The dry run takes the file's real locks while it runs, which is why `lock_timeout` (5 s) and
 `statement_timeout` (120 s) are set for it.
 
-`ship status` tells the clearances apart (`proof: N applied and proven by ship, M found in place and
+What a migration **deletes** and **changes** is measured by the dry run, not read from the SQL: by then
+the file has really run, so a function, a trigger, a cascade or SQL it builds itself counts like any
+statement. Ship compares the tables and columns before and after it and reads the transaction's own
+row counters (`pg_stat_xact_all_tables`): dropped tables and columns, truncated tables and deleted
+rows are deletions; updated rows, rewritten tables and columns with another type are changes. Deferred
+constraints and their triggers run at the end of the dry run, as they would at the commit. The numbers are those of
+the moment of the dry run. A file without a dry run has no such answer, and the screen says so.
+
+A comment in the file that says `code first`, `deploy first` or `after the deploy` is shown as a question: `ship land`
+applies first and deploys after.
+
+`ship status` tells the clearances apart, when its output is not a terminal (`proof: N applied and proven by ship, M found in place and
 recorded, K acked only`, and the newest of each); `ship deploy` treats every kind as cleared. A file
 already proven is not touched again, and if the file on main has changed since, ship says so. Keep
 `ack` for a file that goes after the deploy.
@@ -89,7 +103,7 @@ form but `sql`.
 exist reads as "does not hold". A `sql` condition is a single balanced expression (no `;`, `$` or
 comments) and runs read-only: a condition that tries to write fails instead of persisting.
 
-`ship migrations plan` stops after step 4 and prints the plan: no terminal needed, nothing applied
+`ship migrations plan` stops after step 4 and prints the whole plan: no terminal needed, nothing applied
 or recorded, so a session can check a migration and its declarations before asking the owner to
 apply it. Without a terminal only the first line of a Postgres error is printed, since later lines
 can quote row data.
