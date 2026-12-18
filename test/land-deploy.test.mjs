@@ -96,7 +96,7 @@ test('the runner runs the ship deploy path with the land\'s floor and records ho
 
 test('the runner deploys although GitHub answers its first fetch with a 503', async () => {
   const { s, otherFirst } = await requiresSetup();
-  const flaky = await flakyGit({ fails: 1 });
+  const flaky = await flakyGit({ mirrors: s.deps.mirrorRoot, fails: 1 });
   try {
     const code = await runDetachedDeploy({ cwd: s.work, repo: 't/r', tip: s.head, floors: { 't/api': otherFirst }, id: 'r1', log: '/r1.out' }, { ...s.deps, fetchRetryMs: [10] });
     assert.equal(code, 0, s.lines.join('\n'));

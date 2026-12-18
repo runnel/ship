@@ -292,7 +292,7 @@ exec '${s.deps.gh}' "$@"
 test('a re-read of main that GitHub fails is not tried again: the slot is held and the read has a deadline', async () => {
   const s = await setupDeploy({ seed, change: { 'app/src/a.ts': '2' } });
   await addAcks(s.deps.stateRoot, 't/r', ['db/001.sql']);
-  const flaky = await flakyGit({ after: 1, fails: Infinity }); // the deploy's own first read works
+  const flaky = await flakyGit({ mirrors: s.deps.mirrorRoot, after: 1, fails: Infinity }); // the deploy's own first read works
   try {
     assert.equal(await s.deploy(), 0, s.lines.join('\n'));
     assert.equal(await flaky.fetches(), 2);

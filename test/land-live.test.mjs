@@ -435,7 +435,7 @@ test('a direct deploy\'s own in-progress hold does not end the land: it waits, t
 
 test('the wait after a merge reads once a tick: a fetch GitHub fails is the next tick\'s to try', async () => {
   const l = await landed();
-  const flaky = await flakyGit({ fails: 1 });
+  const flaky = await flakyGit({ mirrors: l.d.mirrorRoot, fails: 1 });
   try {
     assert.equal(await l.wait(), 0, l.s.lines.join('\n'));
   } finally {

@@ -445,23 +445,22 @@ export async function hangingRemote({ gh = false } = {}) {
   };
 }
 
-// A `git` whose first `fails` fetches after the first `after` fail as git does, with `stderr`, and whose
-// every other call is the real git's. Puts its bin first on PATH (which also reaches processes started afterwards);
-// `fetches()` counts the fetches tried, `restore` puts PATH back.
+// A `git` whose first `fails` fetches of a mirror under `mirrors`, after the first `after`, fail as git
+// does, with `stderr`, and whose every other call is the real git's: a fetch an earlier test left
+// running counts for nothing. Puts its bin first on PATH (which also reaches processes started
+// afterwards); `fetches()` counts the fetches tried, `restore` puts PATH back.
 export const GITHUB_503 = "fatal: unable to access 'https://github.com/t/r.git/': The requested URL returned error: 503";
-export async function flakyGit({ fails, after = 0, stderr = GITHUB_503 }) {
+export async function flakyGit({ mirrors, fails, after = 0, stderr = GITHUB_503 }) {
   const bin = await tempDir('flaky-git-');
   const real = (await capture('sh', ['-c', 'command -v git'])).trim();
   const [tried, message] = [join(bin, 'fetches'), join(bin, 'stderr')];
   await writeFile(message, `${stderr}\n`);
   await writeFile(join(bin, 'git'), `#!/bin/sh
-for a in "$@"; do
-  if [ "$a" = fetch ]; then
-    echo x >> '${tried}'
-    n=$(($(wc -l < '${tried}')))
-    if [ "$n" -gt ${after} ] && [ "$n" -le ${after + Math.min(fails, 1_000_000)} ]; then cat '${message}' >&2; exit 128; fi
-  fi
-done
+case "$*" in *'${mirrors}/'*' fetch '*)
+  echo x >> '${tried}'
+  n=$(($(wc -l < '${tried}')))
+  if [ "$n" -gt ${after} ] && [ "$n" -le ${after + Math.min(fails, 1_000_000)} ]; then cat '${message}' >&2; exit 128; fi
+esac
 exec '${real}' "$@"
 `);
   await chmod(join(bin, 'git'), 0o755);

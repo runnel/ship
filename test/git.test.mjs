@@ -334,7 +334,7 @@ const FAST = [10, 10, 10];
 
 test('a mirror fetch that GitHub answered with a 503 is tried again, and each wait is said', async () => {
   const { mirrors, origin, mirror, head } = await mirrorBehind();
-  const flaky = await flakyGit({ fails: 2 });
+  const flaky = await flakyGit({ mirrors, fails: 2 });
   const said = [];
   try {
     await ensureMirror('t/r', { root: mirrors, url: origin, fetchRetryMs: FAST, onRetry: (l) => said.push(l) });
@@ -348,7 +348,7 @@ test('a mirror fetch that GitHub answered with a 503 is tried again, and each wa
 
 test('a transient fault that stays is given up after the last wait, with git\'s own error', async () => {
   const { mirrors, origin } = await mirrorBehind();
-  const flaky = await flakyGit({ fails: Infinity });
+  const flaky = await flakyGit({ mirrors, fails: Infinity });
   try {
     await assert.rejects(ensureMirror('t/r', { root: mirrors, url: origin, fetchRetryMs: FAST }), (e) => !e.timedOut && /returned error: 503/.test(e.stderr));
     assert.equal(await flaky.fetches(), 4);
@@ -383,7 +383,7 @@ for (const [kind, tries, messages] of [
   test(`${kind} fetch faults are tried ${tries === 1 ? 'once' : 'again'}`, async () => {
     const { mirrors, origin } = await mirrorBehind();
     for (const stderr of messages) {
-      const flaky = await flakyGit({ fails: Infinity, stderr });
+      const flaky = await flakyGit({ mirrors, fails: Infinity, stderr });
       try {
         await assert.rejects(ensureMirror('t/r', { root: mirrors, url: origin, fetchRetryMs: [10] }), stderr);
         assert.equal(await flaky.fetches(), tries, stderr);
@@ -399,7 +399,7 @@ test('the fetch of a pull request head is tried again too', async () => {
   await git(['checkout', '--quiet', '-b', 'feat'], work);
   const head = await commitFiles(work, { 'c.txt': 'c\n' }, 'feat');
   await git(['push', '--quiet', 'origin', 'feat:refs/pull/7/head'], work);
-  const flaky = await flakyGit({ fails: 1 });
+  const flaky = await flakyGit({ mirrors, fails: 1 });
   try {
     await fetchCommit(mirror, head, 7, { retryMs: FAST });
     assert.equal(await flaky.fetches(), 2);
@@ -411,7 +411,7 @@ test('the fetch of a pull request head is tried again too', async () => {
 
 test('a fetch with a time limit starts no wait that would pass it', async () => {
   const { mirrors, origin } = await mirrorBehind();
-  const flaky = await flakyGit({ fails: Infinity });
+  const flaky = await flakyGit({ mirrors, fails: Infinity });
   try {
     await assert.rejects(ensureMirror('t/r', { root: mirrors, url: origin, fetchTimeoutMs: 20_000, fetchRetryMs: [60_000] }), (e) => !e.timedOut);
     assert.equal(await flaky.fetches(), 1);
