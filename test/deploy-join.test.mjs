@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { chmod, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { atTestEnd, commitFiles, git, stopBackground, tempDir, tracked, waitUntil } from './helpers.mjs';
+import { atTestEnd, commitFiles, git, stopBackground, tempDir, tracked, waitUntil, flakyGit } from './helpers.mjs';
 import { acquire, ownerInfo } from '../lib/lock.mjs';
 import { addAcks, writeHold } from '../lib/state.mjs';
 import { runDeploy as realRunDeploy } from '../lib/deploy.mjs';
@@ -286,6 +286,20 @@ exec '${s.deps.gh}' "$@"
   s.deps.settleMs = 300;
   assert.equal(await s.deploy(), 0, s.lines.join('\n'));
   assert.match(s.lines.join('\n'), /! could not re-read main \(reading main again took longer than 300 ms\): deploying main@\w+ as planned/);
+  assert.match(await deployMessage(s), new RegExp(`^sha:${s.head} `));
+});
+
+test('a re-read of main that GitHub fails is not tried again: the slot is held and the read has a deadline', async () => {
+  const s = await setupDeploy({ seed, change: { 'app/src/a.ts': '2' } });
+  await addAcks(s.deps.stateRoot, 't/r', ['db/001.sql']);
+  const flaky = await flakyGit({ after: 1, fails: Infinity }); // the deploy's own first read works
+  try {
+    assert.equal(await s.deploy(), 0, s.lines.join('\n'));
+    assert.equal(await flaky.fetches(), 2);
+  } finally {
+    flaky.restore();
+  }
+  assert.match(s.lines.join('\n'), /! could not re-read main \(Command failed: git .*\): deploying main@\w+ as planned/);
   assert.match(await deployMessage(s), new RegExp(`^sha:${s.head} `));
 });
 
