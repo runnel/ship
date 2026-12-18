@@ -12,7 +12,7 @@ import { landDir } from '../lib/land-line.mjs';
 import { deployRunning, migrationRefusal, readDeploys, recordDeployEnd, recordDeployStart, runDetachedDeploy, startDetachedDeploy } from '../lib/land-deploy.mjs';
 import { REQUIRES_REFUSED } from '../lib/deploy.mjs';
 import { at, requiresSetup, setupDeploy } from './deploy-fixture.mjs';
-import { atTestEnd, isAlive, isGone, killQuietly, stopBackground, tempDir, waitUntil } from './helpers.mjs';
+import { atTestEnd, flakyGit, isAlive, isGone, killQuietly, stopBackground, tempDir, waitUntil } from './helpers.mjs';
 
 afterEach(stopBackground, { timeout: 30_000 });
 const TIP = 'a'.repeat(40);
@@ -92,6 +92,18 @@ test('the runner runs the ship deploy path with the land\'s floor and records ho
   assert.equal(code, 0, s.lines.join('\n'));
   assert.ok(s.lines.includes(`✓ requires t/api app: live at or past ${otherFirst.slice(0, 7)}`), s.lines.join('\n'));
   assert.deepEqual((await readDeploys({ d: s.deps, repo: 't/r' })).ended.map((x) => [x.id, x.tip, x.code]), [['r1', s.head, 0]]);
+});
+
+test('the runner deploys although GitHub answers its first fetch with a 503', async () => {
+  const { s, otherFirst } = await requiresSetup();
+  const flaky = await flakyGit({ fails: 1 });
+  try {
+    const code = await runDetachedDeploy({ cwd: s.work, repo: 't/r', tip: s.head, floors: { 't/api': otherFirst }, id: 'r1', log: '/r1.out' }, { ...s.deps, fetchRetryMs: [10] });
+    assert.equal(code, 0, s.lines.join('\n'));
+  } finally {
+    flaky.restore();
+  }
+  assert.ok(s.lines.includes('! git fetch of t/r failed (returned error: 503); trying again in 0.01 s'), s.lines.join('\n'));
 });
 
 test('two runners started at once collapse into one deploy, and both record its result', async () => {

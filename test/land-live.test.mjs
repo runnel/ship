@@ -18,7 +18,7 @@ import { syncMirror } from '../lib/repo.mjs';
 import { at, inProcessDeploy, requiresSetup, setupDeploy } from './deploy-fixture.mjs';
 import { capture } from '../lib/proc.mjs';
 import { claimMarker, markedFiles } from '../lib/notify.mjs';
-import { atTestEnd, commitFiles, git, stopBackground } from './helpers.mjs';
+import { atTestEnd, commitFiles, git, stopBackground, flakyGit } from './helpers.mjs';
 
 afterEach(stopBackground, { timeout: 30_000 });
 
@@ -431,6 +431,18 @@ test('a direct deploy\'s own in-progress hold does not end the land: it waits, t
   assert.equal(l.starts.length, 1);
   assert.ok(l.s.lines.includes('… a deploy of this repository is running; waiting for it to end'), l.s.lines.join('\n'));
   assert.match(l.s.lines.at(-1), /^✓ PR #9 is live \(merged as [0-9a-f]{7}\): app at [0-9a-f]{7}$/);
+});
+
+test('the wait after a merge reads once a tick: a fetch GitHub fails is the next tick\'s to try', async () => {
+  const l = await landed();
+  const flaky = await flakyGit({ fails: 1 });
+  try {
+    assert.equal(await l.wait(), 0, l.s.lines.join('\n'));
+  } finally {
+    flaky.restore();
+  }
+  assert.ok(l.s.lines.some((x) => /^! could not read what is live \(.*\); trying again every 30 s$/.test(x)), l.s.lines.join('\n'));
+  assert.deepEqual(l.s.lines.filter((x) => x.startsWith('! git fetch of')), []);
 });
 
 // The other half of the order above: once the runner is gone without an end, the marker it left is

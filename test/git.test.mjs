@@ -6,7 +6,7 @@ import { ensureMirror, mirrorPath, fetchCommit, revParse, addWorktree, removeWor
 import { validateConfig } from '../lib/config.mjs';
 import { classify } from '../lib/classify.mjs';
 import { capture } from '../lib/proc.mjs';
-import { makeOrigin, commitFiles, git, hangingRemote, isGone, tempDir } from './helpers.mjs';
+import { makeOrigin, commitFiles, git, hangingRemote, isGone, tempDir, flakyGit, GITHUB_503 } from './helpers.mjs';
 
 async function branchAndMain({ feat, main }) {
   const o = await makeOrigin({ 'a.txt': 'a\n' });
@@ -319,4 +319,103 @@ test('a relative SHIP_HOME and SHIP_TMP still give a working mirror: git runs be
   const [mirror, sha] = out.trim().split(' ');
   assert.ok(mirror.startsWith('/'), `the mirror path is absolute: ${mirror}`);
   assert.match(sha, /^[0-9a-f]{40}$/);
+});
+
+// A mirror whose origin has moved on since it was cloned.
+async function mirrorBehind() {
+  const o = await makeOrigin({ 'a.txt': 'a\n' });
+  const root = join(o.root, 'mirrors');
+  const mirror = await ensureMirror('t/r', { root, url: o.origin });
+  const head = await commitFiles(o.work, { 'b.txt': 'b\n' }, 'more');
+  await git(['push', '--quiet', 'origin', 'main'], o.work);
+  return { ...o, mirrors: root, mirror, head };
+}
+const FAST = [10, 10, 10];
+
+test('a mirror fetch that GitHub answered with a 503 is tried again, and each wait is said', async () => {
+  const { mirrors, origin, mirror, head } = await mirrorBehind();
+  const flaky = await flakyGit({ fails: 2 });
+  const said = [];
+  try {
+    await ensureMirror('t/r', { root: mirrors, url: origin, fetchRetryMs: FAST, onRetry: (l) => said.push(l) });
+    assert.equal(await flaky.fetches(), 3);
+  } finally {
+    flaky.restore();
+  }
+  assert.equal(await revParse(mirror, 'refs/heads/main'), head);
+  assert.deepEqual(said, Array(2).fill('! git fetch of t/r failed (returned error: 503); trying again in 0.01 s'));
+});
+
+test('a transient fault that stays is given up after the last wait, with git\'s own error', async () => {
+  const { mirrors, origin } = await mirrorBehind();
+  const flaky = await flakyGit({ fails: Infinity });
+  try {
+    await assert.rejects(ensureMirror('t/r', { root: mirrors, url: origin, fetchRetryMs: FAST }), (e) => !e.timedOut && /returned error: 503/.test(e.stderr));
+    assert.equal(await flaky.fetches(), 4);
+  } finally {
+    flaky.restore();
+  }
+});
+
+const PREFIX = "fatal: unable to access 'https://github.com/t/r.git/': ";
+for (const [kind, tries, messages] of [
+  ['transient', 2, [
+    GITHUB_503,
+    'error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502',
+    `${PREFIX}Could not resolve host: github.com`,
+    `${PREFIX}Failed to connect to github.com port 443 after 75003 ms: Couldn't connect to server`,
+    `${PREFIX}Recv failure: Connection reset by peer`,
+    `${PREFIX}Operation timed out after 300000 milliseconds with 0 out of 0 bytes received`,
+    `${PREFIX}SSL connection timeout`,
+    `${PREFIX}LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to github.com:443`,
+    `${PREFIX}Empty reply from server`,
+    'error: RPC failed; curl 92 HTTP/2 stream 0 was not closed cleanly: CANCEL (err 8)\nfatal: early EOF',
+  ]],
+  ['permanent', 1, [
+    "remote: Repository not found.\nfatal: repository 'https://github.com/t/r.git/' not found",
+    "fatal: Authentication failed for 'https://github.com/t/r.git/'",
+    "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    `${PREFIX}The requested URL returned error: 403`,
+    `${PREFIX}SSL certificate problem: unable to get local issuer certificate`,
+    "fatal: couldn't find remote ref pull/9/head",
+  ]],
+]) {
+  test(`${kind} fetch faults are tried ${tries === 1 ? 'once' : 'again'}`, async () => {
+    const { mirrors, origin } = await mirrorBehind();
+    for (const stderr of messages) {
+      const flaky = await flakyGit({ fails: Infinity, stderr });
+      try {
+        await assert.rejects(ensureMirror('t/r', { root: mirrors, url: origin, fetchRetryMs: [10] }), stderr);
+        assert.equal(await flaky.fetches(), tries, stderr);
+      } finally {
+        flaky.restore();
+      }
+    }
+  });
+}
+
+test('the fetch of a pull request head is tried again too', async () => {
+  const { work, origin, mirrors, mirror } = await mirrorBehind();
+  await git(['checkout', '--quiet', '-b', 'feat'], work);
+  const head = await commitFiles(work, { 'c.txt': 'c\n' }, 'feat');
+  await git(['push', '--quiet', 'origin', 'feat:refs/pull/7/head'], work);
+  const flaky = await flakyGit({ fails: 1 });
+  try {
+    await fetchCommit(mirror, head, 7, { retryMs: FAST });
+    assert.equal(await flaky.fetches(), 2);
+  } finally {
+    flaky.restore();
+  }
+  assert.equal(await ensureMirror('t/r', { root: mirrors, url: origin }), mirror);
+});
+
+test('a fetch with a time limit starts no wait that would pass it', async () => {
+  const { mirrors, origin } = await mirrorBehind();
+  const flaky = await flakyGit({ fails: Infinity });
+  try {
+    await assert.rejects(ensureMirror('t/r', { root: mirrors, url: origin, fetchTimeoutMs: 20_000, fetchRetryMs: [60_000] }), (e) => !e.timedOut);
+    assert.equal(await flaky.fetches(), 1);
+  } finally {
+    flaky.restore();
+  }
 });

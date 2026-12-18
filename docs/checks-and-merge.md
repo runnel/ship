@@ -329,6 +329,13 @@ would leave every deadline in the past. With no such commit the deadline counts 
 `git fetch` 120 s, and the mirror lock and the merge lock 5 minutes. Before the merge each of these
 ends the land with exit 4, and landing again is safe. A step that fails after the merge ends it with 3, except a failure inside a tick of the wait for live (said once, retried).
 
+**A short GitHub outage.** A fetch of the mirror that a passing fault ends (a 5xx answer, a name
+that does not resolve, a broken connection, a time-out) is tried again up to five times, a little
+over a minute of waiting, within the fetch's 120 s; a fetch with no limit (a check, a deploy started
+by hand) starts no new try after two minutes. Anything else (a refused login, a missing repository)
+fails at once. The deploy a land starts retries too. A wait that looks again by itself (the tick
+after the merge) does not retry inside a look.
+
 **Interrupts.** Ctrl-C while queued posts no status and gives the place up. While checking it
 behaves as `ship check` does: the status becomes `error`, the step and the worktree are cleaned
 up. After the merge nothing is undone: the merge stays, and the deploy that a land started keeps
