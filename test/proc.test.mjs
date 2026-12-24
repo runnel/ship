@@ -10,9 +10,12 @@ import { assertGone, isGone, killQuietly, readPid, tempDir } from './helpers.mjs
 const tmp = () => tempDir('proc-');
 
 test('buildEnv keeps only allowlisted keys and forces a real locale', () => {
-  const env = buildEnv({ EXTRA: '1' }, { HOME: '/h', PATH: '/p', SECRET_TOKEN: 's', LC_ALL: 'C', TMPDIR: '/t' });
+  const env = buildEnv({ EXTRA: '1' }, { HOME: '/h', PATH: '/p', SECRET_TOKEN: 's', LC_ALL: 'C', TMPDIR: '/t', NODE_COMPILE_CACHE: '/c', NODE_OPTIONS: '--x' });
   assert.equal(env.HOME, '/h');
   assert.equal(env.TMPDIR, '/t');
+  assert.equal(env.NODE_COMPILE_CACHE, '/c');
+  assert.equal(env.NODE_OPTIONS, undefined);
+  assert.ok(!('NODE_COMPILE_CACHE' in buildEnv({}, { PATH: '/p' })));
   assert.equal(env.SECRET_TOKEN, undefined);
   assert.equal(env.LC_ALL, 'en_US.UTF-8');
   assert.equal(env.CI, 'true');
